@@ -28,6 +28,10 @@ use crate::mft_io::{read_mft_record_io, update_mft_record_io, BootParams};
 
 use std::path::Path;
 
+/// How many records `$MFT` grows by: a quarter of what it has, within these.
+const MIN_RECORDS_PER_GROWTH: u64 = 64;
+const MAX_RECORDS_PER_GROWTH: u64 = 8192;
+
 /// `$MFT` is always MFT record 0.
 const MFT_RECORD_NUMBER: u64 = 0;
 
@@ -306,21 +310,29 @@ pub fn find_or_grow_free_record_io<T: BlockIo + ?Sized>(
     Ok((grown, record))
 }
 
-/// Append storage for 64 records to `$MFT`, and extend `$MFT:$Bitmap` to
+/// Append storage to `$MFT` -- a quarter of what it has, from 64 records to
+/// [`MAX_RECORDS_PER_GROWTH`], fewer when no free run is that long -- and extend `$MFT:$Bitmap` to
 /// describe them when it does not already.
 ///
 /// The bitmap is extended only when it is shorter than `$MFT` will be.
 /// Windows allocates it well ahead of `$MFT`, and when Windows grew `$MFT`
 /// on a volume it was writing it extended `$DATA` and left the bitmap's
 /// length alone; this does the same.
+///
+/// Growing by 64 records each time put a run between other files' clusters
+/// every 64 files, and on a volume with 1024-byte records, which is every
+/// volume Windows formats, record zero had no room for the run list after
+/// about 13 000 files.
 fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error> {
-    const RECORDS_PER_GROWTH: u64 = 64;
     let params = old.params;
-    let bytes = params
-        .file_record_size
-        .checked_mul(RECORDS_PER_GROWTH)
-        .ok_or(Error::io("$MFT growth size overflows"))?;
-    let clusters = bytes.div_ceil(params.cluster_size);
+    let clusters_for = |records: u64| {
+        params
+            .file_record_size
+            .checked_mul(records)
+            .map(|bytes| bytes.div_ceil(params.cluster_size))
+            .ok_or(Error::io("$MFT growth size overflows"))
+    };
+    let least = clusters_for(MIN_RECORDS_PER_GROWTH)?;
     // `$MFT`'s end, from its run list: the new extent is appended there,
     // and every record from the old end to the new one becomes usable.
     let (_, record0) = read_mft_record_io(io, MFT_RECORD_NUMBER)?;
@@ -330,24 +342,38 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         .map(|r| r.starting_vcn + r.length)
         .max()
         .unwrap_or(0);
+    // Right after `$MFT` when that is free, so the run before it grows.
+    let hint = mft_runs
+        .last()
+        .and_then(|r| r.lcn.map(|lcn| lcn + r.length))
+        .unwrap_or(params.mft_lcn);
+    let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
+    // The bitmap's own clusters bound the growth: past them it is refused.
+    let mut wanted = (old.records / 4).clamp(MIN_RECORDS_PER_GROWTH, MAX_RECORDS_PER_GROWTH);
+    if let MftBitmapLayout::NonResident { runs, .. } = &old.layout {
+        let described = runs.iter().map(|r| r.length).sum::<u64>() * params.cluster_size * 8;
+        wanted = wanted.min(described.saturating_sub(old.records)).max(MIN_RECORDS_PER_GROWTH);
+    }
+    let mut clusters = clusters_for(wanted)?;
+    let extents: Vec<(u64, u64)> = loop {
+        if let Some(lcn) = crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, hint)? {
+            break vec![(lcn, clusters)];
+        }
+        if clusters > least {
+            clusters = (clusters / 2).max(least);
+            continue;
+        }
+        // No one run holds even the least: as many runs as the free space
+        // takes, as Windows grows `$MFT` on a fragmented volume. Refusing
+        // there left a volume with free clusters unable to hold one more file.
+        break crate::bitmap::find_free_runs_io(io, &volume_bitmap, clusters, hint)?
+            .ok_or_else(|| Error::no_space(format!("no {clusters} free clusters for $MFT growth")))?;
+    };
     let new_records = end_vcn
         .checked_add(clusters)
         .and_then(|n| n.checked_mul(params.cluster_size))
         .ok_or(Error::io("grown $MFT length overflows"))?
         / params.file_record_size.max(1);
-    let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
-    // One contiguous run when the volume has one; otherwise as many runs
-    // as the free space takes, as Windows grows `$MFT` on a fragmented
-    // volume. Refusing there left a volume with free clusters unable to
-    // hold one more file.
-    let extents: Vec<(u64, u64)> =
-        match crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, params.mft_lcn)? {
-            Some(lcn) => vec![(lcn, clusters)],
-            None => crate::bitmap::find_free_runs_io(io, &volume_bitmap, clusters, params.mft_lcn)?
-                .ok_or_else(|| {
-                    Error::no_space(format!("no {clusters} free clusters for $MFT growth"))
-                })?,
-        };
     let mut taken: Vec<(u64, u64)> = Vec::with_capacity(extents.len());
     let mut result = Ok(());
     for &(lcn, n) in &extents {

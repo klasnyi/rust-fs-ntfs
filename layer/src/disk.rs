@@ -1,18 +1,20 @@
 //! The disk under the engine: whole sectors, changes gathered and written in a safe order.
 //!
 //! The engine changes a few bytes at a time, about 13 writes for one small file. Here they wait
-//! in memory and go to the disk together, in four steps with a barrier after each:
+//! in memory and go to the disk together, in steps with a barrier after each:
 //!
-//!  1. new content, and clusters and records being taken into use (nothing given back yet);
+//!  1. content, and clusters and records being taken into use (nothing given back yet);
 //!  2. records of files;
-//!  3. folders, which make names lead to those records;
+//!  3. blocks of folders, then records of folders, which make names lead to those records;
 //!  4. what is no longer used is given back.
 //!
 //! So wherever the power goes off, a name that was on the disk leads to a file that is whole.
 //! Something given back is not taken again before the giving back has reached the disk.
+//!
+//! An operation the engine could not finish is undone here whole, as if it never started.
 
 use fs_ntfs::block_io::BlockIo;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Whole-sector access to the partition: FSKit's resource, a file descriptor or a test recorder.
 pub trait Raw: Send {
@@ -24,6 +26,10 @@ pub trait Raw: Send {
 
 /// Changes go to the disk when this much of them waits.
 const WAITING_LIMIT: usize = 8 << 20;
+/// What was read is kept up to this much; the engine reads the same places again and again.
+const CACHE_LIMIT: usize = 8 << 20;
+/// Reads are made in blocks of at least this much.
+const BLOCK: usize = 4096;
 /// Content written in pieces this large does not wait.
 const LARGE: usize = 64 << 10;
 /// The longest single write to the disk.
@@ -38,17 +44,24 @@ pub struct Map {
 }
 
 /// The step at which a sector goes to the disk.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Step {
-    /// Content, a record or a folder block not used before, a record that continues another one.
-    New = 1,
-    File = 2,
-    Folder = 3,
-    Unused = 4,
+    /// What is no longer used. Least of all: a sector that holds something else goes with that.
+    Unused,
+    /// Content of files, and everything else nothing leads to yet.
+    Content,
+    /// A record or a folder block not used before.
+    New,
+    File,
+    Block,
+    Folder,
     /// "In use" bits: the added ones first, the removed ones last.
-    Bits = 5,
+    Bits,
 }
 
+const ORDER: [Step; 5] = [Step::New, Step::File, Step::Block, Step::Folder, Step::Unused];
+
+#[derive(Clone)]
 struct Waiting {
     step: Step,
     data: Vec<u8>,
@@ -62,12 +75,19 @@ pub struct Disk<R> {
     size: u64,
     sector: usize,
     waiting: BTreeMap<u64, Waiting>,
+    /// What waited before the operation that is going on, for the sectors it changed.
+    before: Option<HashMap<u64, Option<Waiting>>>,
+    /// The operation needs something that was given back and is not on the disk yet.
+    pub commit_first: bool,
+    /// Content went past the queue and no barrier followed it yet.
+    unordered: bool,
+    cache: HashMap<u64, Vec<u8>>,
 }
 
 impl<R: Raw> Disk<R> {
     pub fn new(raw: R, size: u64, sector: u32) -> Result<Self, String> {
-        if !sector.is_power_of_two() || !(512..=65536).contains(&sector) {
-            return Err(format!("sector size {sector}"));
+        if !sector.is_power_of_two() || !(512..=65536).contains(&sector) || !size.is_multiple_of(u64::from(sector)) {
+            return Err(format!("sector size {sector}, disk size {size}"));
         }
         Ok(Disk {
             raw,
@@ -75,39 +95,105 @@ impl<R: Raw> Disk<R> {
             size,
             sector: sector as usize,
             waiting: BTreeMap::new(),
+            before: None,
+            commit_first: false,
+            unordered: false,
+            cache: HashMap::new(),
         })
     }
 
     fn check(&self, offset: u64, len: usize) -> Result<(), String> {
         match offset.checked_add(len as u64) {
             Some(end) if end <= self.size => Ok(()),
-            _ => Err(format!(
-                "{len} bytes at {offset} do not fit in a disk of {}",
-                self.size
-            )),
+            _ => Err(format!("{len} bytes at {offset} do not fit in a disk of {}", self.size)),
         }
     }
 
-    /// Everything the engine changed is on the disk when this returns.
+    /// The disk as it is now, whatever waits here.
+    fn read_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        if buf.len() >= LARGE {
+            return self.raw.read(offset, buf);
+        }
+        let block = self.sector.max(BLOCK) as u64;
+        let end = offset + buf.len() as u64;
+        let mut at = offset / block * block;
+        while at < end {
+            if !self.cache.contains_key(&at) {
+                // The last block of the disk may be short.
+                let mut d = vec![0; block.min(self.size - at) as usize];
+                self.raw.read(at, &mut d)?;
+                if self.cache.len() * block as usize >= CACHE_LIMIT {
+                    self.cache.clear();
+                }
+                self.cache.insert(at, d);
+            }
+            let d = &self.cache[&at];
+            let (a, b) = (at.max(offset), (at + d.len() as u64).min(end));
+            buf[(a - offset) as usize..(b - offset) as usize].copy_from_slice(&d[(a - at) as usize..(b - at) as usize]);
+            at += block;
+        }
+        Ok(())
+    }
+
+    fn write_disk(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        let block = self.sector.max(BLOCK) as u64;
+        let mut at = offset / block * block;
+        while at < offset + data.len() as u64 {
+            self.cache.remove(&at);
+            at += block;
+        }
+        self.raw.write(offset, data)
+    }
+
+    /// An operation starts: until `keep` or `undo` only content goes to the disk.
+    pub fn begin(&mut self) {
+        self.before = Some(HashMap::new());
+        self.commit_first = false;
+    }
+
+    pub fn keep(&mut self) {
+        self.before = None;
+    }
+
+    pub fn undo(&mut self) {
+        for (at, w) in self.before.take().into_iter().flatten() {
+            match w {
+                Some(w) => self.waiting.insert(at, w),
+                None => self.waiting.remove(&at),
+            };
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.waiting.len() * self.sector >= WAITING_LIMIT
+    }
+
+    /// Everything the engine changed is on the disk when this returns. After an error it all
+    /// still waits: the disk may hold a part of it, and every step can be repeated.
     pub fn commit(&mut self) -> Result<(), String> {
-        for step in [Step::New, Step::File, Step::Folder, Step::Unused] {
+        let waiting = std::mem::take(&mut self.waiting);
+        let done = self.write_out(&waiting);
+        if done.is_err() {
+            self.waiting = waiting;
+        }
+        done
+    }
+
+    fn write_out(&mut self, waiting: &BTreeMap<u64, Waiting>) -> Result<(), String> {
+        for step in ORDER {
             let mut run: Vec<u8> = Vec::new();
             let (mut start, mut wrote) = (0, false);
-            for (&at, w) in &self.waiting {
+            for (&at, w) in waiting {
                 let mut data = std::borrow::Cow::Borrowed(&w.data);
                 match (w.step, step) {
-                    (Step::Bits, Step::New) => data
-                        .to_mut()
-                        .iter_mut()
-                        .zip(&w.was)
-                        .for_each(|(n, o)| *n |= o),
-                    (Step::Bits, Step::Unused)
-                        if w.was.iter().zip(&w.data).any(|(o, n)| o & !n != 0) => {}
+                    (Step::Bits, Step::New) => data.to_mut().iter_mut().zip(&w.was).for_each(|(n, o)| *n |= o),
+                    (Step::Bits, Step::Unused) if w.was.iter().zip(&w.data).any(|(o, n)| o & !n != 0) => {}
+                    (Step::Content, Step::New) => {}
                     (a, b) if a == b => {}
                     _ => continue,
                 }
                 if !run.is_empty() && (at != start + run.len() as u64 || run.len() >= WRITE_LIMIT) {
-                    self.raw.write(start, &run)?;
+                    self.write_disk(start, &run)?;
                     run.clear();
                 }
                 if run.is_empty() {
@@ -117,11 +203,13 @@ impl<R: Raw> Disk<R> {
                 wrote = true;
             }
             if wrote {
-                self.raw.write(start, &run)?;
+                self.write_disk(start, &run)?;
+            }
+            if wrote || (step == Step::New && self.unordered) {
                 self.raw.barrier()?;
+                self.unordered = false;
             }
         }
-        self.waiting.clear();
         Ok(())
     }
 
@@ -131,7 +219,7 @@ impl<R: Raw> Disk<R> {
             return Ok(w.data.clone());
         }
         let mut d = vec![0; self.sector];
-        self.raw.read(at, &mut d)?;
+        self.read_disk(at, &mut d)?;
         Ok(d)
     }
 
@@ -139,94 +227,118 @@ impl<R: Raw> Disk<R> {
     fn on_disk(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
         let from = offset / self.sector as u64 * self.sector as u64;
         let mut d = vec![0; self.sector];
-        self.raw.read(from, &mut d)?;
+        self.read_disk(from, &mut d)?;
         let skip = (offset - from) as usize;
         Ok(d[skip..skip + len].to_vec())
     }
 
-    /// The step for a whole record or index block; `None` for anything else.
-    fn step_of(&mut self, offset: u64, buf: &[u8]) -> Result<Option<Step>, String> {
+    /// The step for a whole record or folder block; `Content` for anything else.
+    fn step_of(&mut self, offset: u64, buf: &[u8]) -> Result<Step, String> {
         if buf.starts_with(b"INDX") {
             let new = !self.on_disk(offset, 4)?.starts_with(b"INDX");
-            return Ok(Some(if new { Step::New } else { Step::Folder }));
+            return Ok(if new { Step::New } else { Step::Block });
         }
-
         if !buf.starts_with(b"FILE") || buf.len() != self.map.record_size {
-            return Ok(None);
+            return Ok(Step::Content);
         }
-        let (used, folder) = (buf[0x16] & 1 != 0, buf[0x16] & 2 != 0);
-        if !used {
-            return Ok(Some(Step::Unused));
-        }
-        // The record number of the first record of the file, when this one continues it.
-        if buf[0x20..0x26] != [0; 6] {
-            return Ok(Some(Step::New));
+        if buf[0x16] & 1 == 0 {
+            return Ok(Step::Unused);
         }
         let now = self.on_disk(offset, 0x17)?;
-        let new = !now.starts_with(b"FILE") || now[0x16] & 1 == 0;
-        Ok(Some(if new {
+        Ok(if !now.starts_with(b"FILE") || now[0x16] & 1 == 0 {
             Step::New
-        } else if folder {
+        } else if buf[0x16] & 2 != 0 {
             Step::Folder
         } else {
             Step::File
-        }))
+        })
     }
 
-    fn put(&mut self, at: u64, from: usize, part: &[u8], step: Option<Step>) -> Result<(), String> {
-        let bits = self.map.bitmaps.iter().any(|&(a, b)| (a..b).contains(&at));
-        let mut data = if part.len() == self.sector && !bits {
+    fn put(&mut self, at: u64, from: usize, part: &[u8], step: Step) -> Result<(), String> {
+        let whole = part.len() == self.sector;
+        let mut data = if whole && step != Step::Bits {
             vec![0; self.sector]
         } else {
             self.sector_at(at)?
         };
-        if bits {
-            let was = match self.waiting.get(&at) {
-                Some(w) if w.step == Step::Bits => w.was.clone(),
-                _ => data.clone(),
-            };
-            let again = part
+        let old = self.waiting.get(&at);
+        if step == Step::Bits {
+            let was = old.map_or_else(|| data.clone(), |w| w.was.clone());
+            if part
                 .iter()
                 .enumerate()
-                .any(|(i, n)| n & !data[from + i] & was[from + i] != 0);
-            data[from..from + part.len()].copy_from_slice(part);
-            if again {
-                self.commit()?;
-                let was = self.sector_at(at)?;
-                self.waiting.insert(
-                    at,
-                    Waiting {
-                        step: Step::Bits,
-                        data,
-                        was,
-                    },
-                );
-            } else {
-                self.waiting.insert(
-                    at,
-                    Waiting {
-                        step: Step::Bits,
-                        data,
-                        was,
-                    },
-                );
+                .any(|(i, n)| n & !data[from + i] & was[from + i] != 0)
+            {
+                self.commit_first = true;
+                return Err("given back and not on the disk yet".into());
             }
+            data[from..from + part.len()].copy_from_slice(part);
+            self.wait(at, Some(Waiting { step, data, was }));
             return Ok(());
         }
+        // Several records in one sector, or a part of a record: the sector keeps the later step.
+        let step = match old {
+            Some(w) if !whole => w.step.max(step),
+            _ => step,
+        };
         data[from..from + part.len()].copy_from_slice(part);
-        // A part of something keeps the step of the whole.
-        let step = step
-            .or(self.waiting.get(&at).map(|w| w.step))
-            .unwrap_or(Step::New);
-        self.waiting.insert(
+        self.wait(
             at,
-            Waiting {
+            Some(Waiting {
                 step,
                 data,
                 was: Vec::new(),
-            },
+            }),
         );
         Ok(())
+    }
+
+    fn wait(&mut self, at: u64, w: Option<Waiting>) {
+        let old = match w {
+            Some(w) => self.waiting.insert(at, w),
+            None => self.waiting.remove(&at),
+        };
+        if let Some(before) = &mut self.before {
+            before.entry(at).or_insert(old);
+        }
+    }
+
+    /// Content goes to the disk at once: nothing leads to it yet, or it is the file's own place.
+    fn write_content(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+        self.write_disk(at, data)?;
+        self.unordered = true;
+        let old: Vec<u64> = self
+            .waiting
+            .range(at..at + data.len() as u64)
+            .map(|(&k, _)| k)
+            .collect();
+        old.into_iter().for_each(|k| self.wait(k, None));
+        Ok(())
+    }
+
+    /// One long operation must not fill the memory with content.
+    fn spill_content(&mut self) -> Result<(), String> {
+        let all: Vec<(u64, Vec<u8>)> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| w.step == Step::Content)
+            .map(|(&at, w)| (at, w.data.clone()))
+            .collect();
+        let mut run: (u64, Vec<u8>) = (0, Vec::new());
+        for (at, data) in all {
+            if at != run.0 + run.1.len() as u64 || run.1.len() >= WRITE_LIMIT {
+                if !run.1.is_empty() {
+                    self.write_content(run.0, &run.1)?;
+                }
+                run = (at, Vec::new());
+            }
+            run.1.extend_from_slice(&data);
+        }
+        if run.1.is_empty() {
+            Ok(())
+        } else {
+            self.write_content(run.0, &run.1)
+        }
     }
 }
 
@@ -240,10 +352,10 @@ impl<R: Raw> BlockIo for Disk<R> {
         let (from, end) = (offset / s * s, offset + buf.len() as u64);
         let to = end.div_ceil(s) * s;
         if from == offset && to == end {
-            self.raw.read(from, buf)?;
+            self.read_disk(from, buf)?;
         } else {
             let mut whole = vec![0; (to - from) as usize];
-            self.raw.read(from, &mut whole)?;
+            self.read_disk(from, &mut whole)?;
             let skip = (offset - from) as usize;
             buf.copy_from_slice(&whole[skip..skip + buf.len()]);
         }
@@ -258,20 +370,16 @@ impl<R: Raw> BlockIo for Disk<R> {
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         self.check(offset, buf.len())?;
         let (s, end) = (self.sector as u64, offset + buf.len() as u64);
-        let step = self.step_of(offset, buf)?;
+        let step = if self.map.bitmaps.iter().any(|&(a, b)| offset < b && end > a) {
+            Step::Bits
+        } else {
+            self.step_of(offset, buf)?
+        };
         let mut at = offset / s * s;
         while at < end {
-            // The clusters are not in use on the disk yet, or it is this file's own content.
-            if step.is_none() && at >= offset && (end - at) as usize >= LARGE {
+            if step == Step::Content && at >= offset && (end - at) as usize >= LARGE {
                 let n = ((end - at) as usize).min(WRITE_LIMIT) / self.sector * self.sector;
-                let old: Vec<u64> = self
-                    .waiting
-                    .range(at..at + n as u64)
-                    .map(|(&k, _)| k)
-                    .collect();
-                old.iter().for_each(|k| drop(self.waiting.remove(k)));
-                self.raw
-                    .write(at, &buf[(at - offset) as usize..(at - offset) as usize + n])?;
+                self.write_content(at, &buf[(at - offset) as usize..(at - offset) as usize + n])?;
                 at += n as u64;
                 continue;
             }
@@ -284,6 +392,9 @@ impl<R: Raw> BlockIo for Disk<R> {
             )?;
             at += s;
         }
+        if step == Step::Content && self.waiting.len() * self.sector >= 2 * WAITING_LIMIT {
+            self.spill_content()?;
+        }
         Ok(())
     }
 
@@ -291,12 +402,8 @@ impl<R: Raw> BlockIo for Disk<R> {
         self.size
     }
 
-    /// The engine asks for order here. The order of the steps gives it, so nothing is written
-    /// until enough waits; stopping here leaves at worst something in use that nobody uses.
+    /// The engine asks for order here. The steps give it.
     fn sync(&mut self) -> Result<(), String> {
-        if self.waiting.len() * self.sector >= WAITING_LIMIT {
-            self.commit()?;
-        }
         Ok(())
     }
 }
@@ -325,20 +432,22 @@ mod tests {
         }
     }
 
-    fn disk() -> Disk<Ram> {
-        let mut d = Disk::new(Ram(vec![0; 1 << 20], vec![]), 1 << 20, 4096).unwrap();
+    fn disk_of(mb: usize, record_size: usize) -> Disk<Ram> {
+        let mut d = Disk::new(Ram(vec![0; mb << 20], vec![]), (mb as u64) << 20, 4096).unwrap();
         d.map = Map {
-            record_size: 4096,
+            record_size,
             bitmaps: vec![(10 * 4096, 11 * 4096)],
         };
         d
     }
+    fn disk() -> Disk<Ram> {
+        disk_of(1, 4096)
+    }
 
-    fn record(used: bool, folder: bool, continues: u8) -> Vec<u8> {
-        let mut r = vec![0; 4096];
+    fn record(size: usize, used: bool, folder: bool) -> Vec<u8> {
+        let mut r = vec![0; size];
         r[..4].copy_from_slice(b"FILE");
         r[0x16] = used as u8 | (folder as u8) << 1;
-        r[0x20] = continues;
         r
     }
 
@@ -349,12 +458,7 @@ mod tests {
         d.write_all_at(8192, &[2; 4096]).unwrap();
         let mut b = [9; 14];
         d.read_exact_at(4088, &mut b).unwrap();
-        assert_eq!(
-            b,
-            [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
-            "a read sees what waits"
-        );
-        d.sync().unwrap();
+        assert_eq!(b, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0], "a read sees what waits");
         assert!(d.raw.1.is_empty(), "little waits, nothing is written");
         d.commit().unwrap();
         d.commit().unwrap();
@@ -363,41 +467,54 @@ mod tests {
             (d.raw.0[4089], d.raw.0[4090], d.raw.0[4099], d.raw.0[4100]),
             (0, 1, 1, 0)
         );
-        assert!(
-            d.write_all_at((1 << 20) - 1, &[0; 2]).is_err(),
-            "past the end"
-        );
+        assert!(d.write_all_at((1 << 20) - 1, &[0; 2]).is_err(), "past the end");
     }
 
     #[test]
     fn steps_go_in_order() {
         let mut d = disk();
-        for at in [20, 22, 24] {
-            d.write_all_at(at * 4096, &record(true, false, 0)).unwrap();
+        for at in [20, 22, 24, 28] {
+            d.write_all_at(at * 4096, &record(4096, true, at == 28)).unwrap();
         }
+        d.write_all_at(30 * 4096, b"INDX").unwrap();
         d.write_all_at(10 * 4096, &[0b0011]).unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "20+1", "22+1", "24+1", "|"],
-            "records not used before go first"
+            ["10+1", "20+1", "22+1", "24+1", "28+1", "30+1", "|"],
+            "new things go first"
         );
         d.raw.1.clear();
 
-        d.write_all_at(24 * 4096, &record(false, false, 0)).unwrap();
-        d.raw.0[30 * 4096..][..4].copy_from_slice(b"INDX");
+        d.write_all_at(28 * 4096, &record(4096, true, true)).unwrap();
+        d.write_all_at(24 * 4096, &record(4096, false, false)).unwrap();
         d.write_all_at(30 * 4096, b"INDX").unwrap();
-        d.write_all_at(31 * 4096, b"INDX").unwrap();
-        d.write_all_at(20 * 4096, &record(true, false, 0)).unwrap();
+        d.write_all_at(20 * 4096, &record(4096, true, false)).unwrap();
         d.write_all_at(10 * 4096, &[0b0110]).unwrap();
-        d.write_all_at(26 * 4096, &record(true, false, 7)).unwrap();
         d.write_all_at(40 * 4096, &[5; 100]).unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "26+1", "31+1", "40+1", "|", "20+1", "|", "30+1", "|", "10+1", "24+1", "|"]
+            ["10+1", "40+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "10+1", "24+1", "|"]
         );
         assert_eq!(d.raw.0[10 * 4096], 0b0110);
+    }
+
+    #[test]
+    fn records_that_share_a_sector_go_with_the_one_that_matters() {
+        let mut d = disk_of(1, 1024);
+        d.write_all_at(20 * 4096, &record(1024, true, false)).unwrap();
+        d.commit().unwrap();
+        d.raw.1.clear();
+        d.write_all_at(20 * 4096 + 1024, &record(1024, true, false)).unwrap();
+        d.write_all_at(20 * 4096, &record(1024, false, false)).unwrap();
+        d.write_all_at(30 * 4096, b"INDX").unwrap();
+        d.commit().unwrap();
+        assert_eq!(
+            d.raw.1,
+            ["20+1", "30+1", "|"],
+            "the new record does not wait for the unused one"
+        );
     }
 
     #[test]
@@ -408,23 +525,64 @@ mod tests {
         d.raw.1.clear();
         d.write_all_at(10 * 4096, &[0b1011]).unwrap();
         d.write_all_at(10 * 4096, &[0b1_1011]).unwrap();
-        assert!(d.raw.1.is_empty());
-        d.write_all_at(10 * 4096, &[0b1_1111]).unwrap();
+        assert!(d.write_all_at(10 * 4096, &[0b1_1111]).is_err() && d.commit_first);
+        d.commit().unwrap();
         assert_eq!(d.raw.1, ["10+1", "|", "10+1", "|"]);
         assert_eq!(d.raw.0[10 * 4096], 0b1_1011);
+        d.write_all_at(10 * 4096, &[0b1_1111]).unwrap();
         d.commit().unwrap();
         assert_eq!(d.raw.0[10 * 4096], 0b1_1111);
     }
 
     #[test]
+    fn giving_back_a_large_file_waits_too() {
+        let mut d = disk_of(2, 4096);
+        d.map.bitmaps = vec![(10 * 4096, 60 * 4096)];
+        d.raw.0[10 * 4096..60 * 4096].fill(0xff);
+        d.write_all_at(10 * 4096, &[0; 100_000]).unwrap();
+        assert!(d.raw.1.is_empty(), "the clusters are still the file's on the disk");
+        assert!(d.write_all_at(10 * 4096, &[1]).is_err() && d.commit_first);
+    }
+
+    #[test]
+    fn an_operation_is_undone_whole() {
+        let mut d = disk();
+        d.write_all_at(0, &[1; 10]).unwrap();
+        d.begin();
+        d.write_all_at(5, &[2; 10]).unwrap();
+        d.write_all_at(8192, &[2]).unwrap();
+        d.undo();
+        let mut b = [0; 12];
+        d.read_exact_at(0, &mut b).unwrap();
+        assert_eq!(b, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+        d.commit().unwrap();
+        assert_eq!(d.raw.1, ["0+1", "|"]);
+    }
+
+    #[test]
     fn large_content_does_not_wait() {
         let mut d = disk();
+        let mut b = [0; 4];
+        d.read_exact_at(50 * 4096, &mut b).unwrap();
         d.write_all_at(50 * 4096, &[1; 4096]).unwrap();
-        d.write_all_at(50 * 4096, &[9; 200_000]).unwrap();
+        d.write_all_at(50 * 4096, &[9; 48 * 4096]).unwrap();
+        d.read_exact_at(50 * 4096, &mut b).unwrap();
+        assert_eq!(b, [9; 4], "a read sees it");
         d.commit().unwrap();
-        assert!(d.raw.0[50 * 4096..50 * 4096 + 200_000]
-            .iter()
-            .all(|&b| b == 9));
-        assert_eq!(d.raw.0[50 * 4096 + 200_000], 0);
+        assert_eq!(d.raw.1, ["50+48", "|"], "a barrier follows, though nothing else waited");
+        assert!(d.raw.0[50 * 4096..50 * 4096 + 48 * 4096].iter().all(|&b| b == 9));
+    }
+
+    #[test]
+    fn one_long_operation_does_not_fill_the_memory() {
+        let mut d = disk_of(64, 4096);
+        d.begin();
+        for at in 100..15_000u64 {
+            d.write_all_at(at * 4096, &[7; 4096]).unwrap();
+            assert!(d.waiting.len() * 4096 <= 2 * WAITING_LIMIT);
+        }
+        d.keep();
+        d.commit().unwrap();
+        assert!(d.raw.0[100 * 4096..15_000 * 4096].iter().all(|&b| b == 7));
     }
 }

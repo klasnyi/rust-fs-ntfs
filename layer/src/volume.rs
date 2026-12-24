@@ -1,12 +1,16 @@
-//! One open NTFS volume. Items are known by their record number, as FSKit knows them.
+//! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::error::{Error, Kind};
-use fs_ntfs::{bitmap, fsck, mft_bitmap, read, write};
+use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read, write};
 use std::collections::HashMap;
 
-pub const ROOT: u64 = read::ROOT_RECORD_NUMBER;
+/// An item: its record, and in the upper 16 bits how many times the record was used, so that
+/// a number kept after the file is gone never leads to another file.
+pub type Id = u64;
+
+pub const ROOT: Id = read::ROOT_RECORD_NUMBER;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -36,13 +40,23 @@ fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
     })
 }
 
+fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
+    if record == ROOT {
+        return Ok(ROOT);
+    }
+    let (_, bytes) = mft_io::read_mft_record_io(disk, record)?;
+    Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
+}
+
 pub struct Volume<R: Raw> {
     pub disk: Disk<R>,
     writable: bool,
     /// The volume is marked "not closed" while this is true.
     marked: bool,
+    /// The disk failed in the middle of a change: the mark stays for good.
+    broken: bool,
     /// The folder and the name of every item in use; the engine finds items by path.
-    items: HashMap<u64, (u64, String)>,
+    items: HashMap<Id, (Id, String)>,
 }
 
 impl<R: Raw> Volume<R> {
@@ -57,17 +71,27 @@ impl<R: Raw> Volume<R> {
             disk,
             writable,
             marked: false,
+            broken: false,
             items: HashMap::new(),
+        })
+    }
+
+    /// Everything changed so far is on the disk when this returns.
+    pub fn sync(&mut self) -> Result<()> {
+        self.disk.commit().map_err(|e| {
+            self.broken = true;
+            Error::io(e)
         })
     }
 
     /// Everything is on the disk and the volume is marked as closed.
     pub fn close(&mut self) -> Result<()> {
-        self.disk.commit()?;
-        if self.marked {
+        self.sync()?;
+        if self.marked && !self.broken {
             fsck::clear_dirty_io(&mut self.disk)?;
-            self.disk.commit()?;
+            // Whatever comes next, a new change has to mark the volume again.
             self.marked = false;
+            self.sync()?;
         }
         Ok(())
     }
@@ -85,161 +109,181 @@ impl<R: Raw> Volume<R> {
         })
     }
 
-    /// The first change marks the volume "not closed", so that a computer which gets it
-    /// after a break knows to check it.
-    fn changing(&mut self) -> Result<&mut Disk<R>> {
+    /// One operation: done whole or not at all. The first one marks the volume "not closed",
+    /// so that a computer which gets it after a break knows to check it.
+    fn change<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
         if !self.writable {
             return Err(Error::refused("the volume is open for reading only"));
         }
         if !self.marked {
             fsck::set_dirty_io(&mut self.disk)?;
-            self.disk.commit()?;
+            self.sync()?;
             self.marked = true;
         }
-        self.disk.map = map(&mut self.disk)?;
-        Ok(&mut self.disk)
+        let mut done = self.attempt(&op);
+        if done.is_err() && self.disk.commit_first {
+            self.sync()?;
+            done = self.attempt(&op);
+        }
+        if self.disk.is_full() {
+            self.sync()?;
+        }
+        done
     }
 
-    fn path(&self, folder: u64, name: &str) -> Result<String> {
+    fn attempt<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
+        self.disk.map = map(&mut self.disk)?;
+        self.disk.begin();
+        let done = op(&mut self.disk);
+        match done {
+            Ok(_) => self.disk.keep(),
+            Err(_) => self.disk.undo(),
+        }
+        done
+    }
+
+    /// The record of an item that is still the same item.
+    fn record(&mut self, id: Id) -> Result<u64> {
+        let record = id & 0xffff_ffff_ffff;
+        if id != ROOT && id_of(&mut self.disk, record)? != id {
+            return Err(Error::not_found("the file is gone"));
+        }
+        Ok(record)
+    }
+
+    fn path(&self, folder: Id, name: &str) -> Result<String> {
         if name.is_empty() || name.contains('/') {
             return Err(Error::invalid(format!("the name '{name}'")));
         }
         let mut path = format!("/{name}");
         let mut at = folder;
         while at != ROOT {
-            let (up, own) = self
-                .items
-                .get(&at)
-                .ok_or_else(|| Error::not_found(format!("item {at} was not looked up")))?;
+            let (up, own) = self.place(at)?;
             path = format!("/{own}{path}");
             at = *up;
         }
         Ok(path)
     }
 
-    fn path_of(&self, id: u64) -> Result<String> {
-        let (up, own) = self
-            .items
+    fn place(&self, id: Id) -> Result<&(Id, String)> {
+        self.items
             .get(&id)
-            .ok_or_else(|| Error::not_found(format!("item {id} was not looked up")))?;
-        self.path(*up, own)
+            .ok_or_else(|| Error::not_found(format!("item {id:#x} was not looked up")))
     }
 
-    fn remember(&mut self, folder: u64, name: &str, id: u64) {
+    fn find_path(&mut self, path: &str) -> Result<Id> {
+        let record = read::resolve_path(&mut self.disk, path)?;
+        id_of(&mut self.disk, record)
+    }
+
+    pub fn find(&mut self, folder: Id, name: &str) -> Result<Id> {
+        let id = self.find_path(&self.path(folder, name)?)?;
         self.items.insert(id, (folder, name.to_string()));
-    }
-
-    pub fn find(&mut self, folder: u64, name: &str) -> Result<u64> {
-        let path = self.path(folder, name)?;
-        let id = read::resolve_path(&mut self.disk, &path)?;
-        self.remember(folder, name, id);
         Ok(id)
     }
 
     /// The caller does not need the item any more.
-    pub fn forget(&mut self, id: u64) {
+    pub fn forget(&mut self, id: Id) {
         self.items.remove(&id);
     }
 
-    pub fn stat(&mut self, id: u64) -> Result<read::Stat> {
-        read::read_stat(&mut self.disk, id)
+    pub fn stat(&mut self, id: Id) -> Result<read::Stat> {
+        let record = self.record(id)?;
+        read::read_stat(&mut self.disk, record)
     }
 
-    pub fn list(&mut self, folder: u64) -> Result<Vec<read::DirEntry>> {
-        let mut all = read::read_dir_entries(&mut self.disk, folder)?;
+    pub fn list(&mut self, folder: Id) -> Result<Vec<read::DirEntry>> {
+        let record = self.record(folder)?;
+        let mut all = read::read_dir_entries(&mut self.disk, record)?;
         all.retain(read::listed_to_hosts);
         Ok(all)
     }
 
-    pub fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let data = read::read_attribute_range(
-            &mut self.disk,
-            id,
-            AttrType::Data,
-            None,
-            offset,
-            buf.len(),
-        )?;
+    pub fn read(&mut self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let record = self.record(id)?;
+        let data = read::read_attribute_range(&mut self.disk, record, AttrType::Data, None, offset, buf.len())?;
         buf[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
 
     /// Writes past the end make the file longer; a gap reads back as zeros.
-    pub fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let path = self.path_of(id)?;
-        match write::write_at_io(self.changing()?, &path, offset, data)? {
+    pub fn write(&mut self, id: Id, offset: u64, data: &[u8]) -> Result<()> {
+        self.record(id)?;
+        let (up, name) = self.place(id)?;
+        let path = self.path(*up, name)?;
+        match self.change(|d| write::write_at_io(d, &path, offset, data))? {
             n if n == data.len() as u64 => Ok(()),
             n => Err(Error::io(format!("{n} of {} bytes written", data.len()))),
         }
     }
 
-    pub fn set_size(&mut self, id: u64, size: u64) -> Result<()> {
-        write::truncate_by_record_number_io(self.changing()?, id, size).map(|_| ())
+    pub fn set_size(&mut self, id: Id, size: u64) -> Result<()> {
+        let record = self.record(id)?;
+        self.change(|d| write::truncate_by_record_number_io(d, record, size))
+            .map(|_| ())
     }
 
-    pub fn set_times(&mut self, id: u64, times: write::FileTimes) -> Result<()> {
-        write::set_times_by_record_number_io(self.changing()?, id, times)
+    pub fn set_times(&mut self, id: Id, times: write::FileTimes) -> Result<()> {
+        let record = self.record(id)?;
+        self.change(|d| write::set_times_by_record_number_io(d, record, times))
     }
 
-    pub fn create(&mut self, folder: u64, name: &str, is_folder: bool) -> Result<u64> {
+    pub fn create(&mut self, folder: Id, name: &str, is_folder: bool) -> Result<Id> {
         let path = self.path(folder, name)?;
         let parent = &path[..path.len() - name.len()];
-        let disk = self.changing()?;
         let make = if is_folder {
             write::mkdir_io
         } else {
             write::create_file_io
         };
-        let id = make(disk, parent, name)?;
-        self.remember(folder, name, id);
+        let record = self.change(|d| make(d, parent, name))?;
+        let id = id_of(&mut self.disk, record)?;
+        self.items.insert(id, (folder, name.to_string()));
         Ok(id)
     }
 
-    pub fn remove(&mut self, folder: u64, name: &str) -> Result<()> {
+    pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
         let path = self.path(folder, name)?;
-        let id = read::resolve_path(&mut self.disk, &path)?;
-        write::remove_io(self.changing()?, &path)?;
+        let id = self.find_path(&path)?;
+        self.change(|d| write::remove_io(d, &path))?;
         self.forget(id);
         Ok(())
     }
 
     /// Rename or move. With `replace`, a file or an empty folder in the way is replaced.
-    pub fn rename(
-        &mut self,
-        folder: u64,
-        name: &str,
-        to: u64,
-        new: &str,
-        replace: bool,
-    ) -> Result<()> {
+    pub fn rename(&mut self, folder: Id, name: &str, to: Id, new: &str, replace: bool) -> Result<()> {
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
-        let id = read::resolve_path(&mut self.disk, &from)?;
-        let disk = self.changing()?;
-        if folder == to {
-            write::rename_replace_io(disk, &from, new, replace)?;
-        } else {
-            if replace {
-                match write::remove_io(disk, &dest) {
-                    Err(e) if e.kind() != Kind::NotFound => return Err(e),
-                    _ => {}
-                }
+        let id = self.find_path(&from)?;
+        let gone = match self.find_path(&dest) {
+            Ok(there) if there != id => Some(there),
+            Err(e) if e.kind() != Kind::NotFound => return Err(e),
+            _ => None,
+        };
+        let removes_first = folder != to && gone.is_some() && replace;
+        if let (true, Some(there)) = (removes_first, gone) {
+            match (self.stat(id)?.is_dir, self.stat(there)?.is_dir) {
+                (true, false) => return Err(Error::not_directory(format!("'{new}' is not a folder"))),
+                (false, true) => return Err(Error::is_directory(format!("'{new}' is a folder"))),
+                _ => {}
             }
-            write::move_to_io(disk, &from, &dest[..dest.len() - new.len()], new)?;
         }
-        self.remember(to, new, id);
+        // Undone whole when the move is refused after the removal.
+        self.change(|d| {
+            if folder == to {
+                return write::rename_replace_io(d, &from, new, replace);
+            }
+            if removes_first {
+                write::remove_io(d, &dest)?;
+            }
+            write::move_to_io(d, &from, &dest[..dest.len() - new.len()], new)
+        })?;
+        gone.into_iter().for_each(|there| self.forget(there));
+        self.items.insert(id, (to, new.to_string()));
         Ok(())
     }
 
-    pub fn link(&mut self, folder: u64, name: &str, to: u64, new: &str) -> Result<()> {
+    pub fn link(&mut self, folder: Id, name: &str, to: Id, new: &str) -> Result<()> {
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
-        write::link_io(
-            self.changing()?,
-            &from,
-            &dest[..dest.len() - new.len()],
-            new,
-        )
+        self.change(|d| write::link_io(d, &from, &dest[..dest.len() - new.len()], new))
     }
 }

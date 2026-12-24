@@ -1,13 +1,14 @@
 //! The test stand: works on an image through the layer, as Finder will, and remembers every write.
 //!
 //!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N]
-//!   stand states <image before the run> <offset> <log> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
+//!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
 //! `--every N` sends the changes to the disk after every N operations, as time does in real work.
 //! A script has one operation per line, fields split by tabs:
 //!   mkdir P | put LOCAL P | tree LOCAL P | patch P OFFSET LOCAL | cut P SIZE | rm P | mv A B | link A B
 //! `states` cuts the run at every barrier, keeps a random part of the writes after it, as a power
-//! cut does (whole pieces of 4096 bytes, or of 512 on the worst disks), and looks at the disk: which files that were there before are damaged, what is broken.
+//! cut does (whole pieces of 4096 bytes, or of 512 on the worst disks), and looks at the disk: which files that the script
+//! does not name are damaged, what is broken.
 
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck::{self, CheckFinding as F};
@@ -85,8 +86,7 @@ impl Image {
             l.write_all(&[kind]).map_err(err("log"))?;
             if kind == b'W' {
                 l.write_all(&offset.to_le_bytes()).map_err(err("log"))?;
-                l.write_all(&(data.len() as u64).to_le_bytes())
-                    .map_err(err("log"))?;
+                l.write_all(&(data.len() as u64).to_le_bytes()).map_err(err("log"))?;
                 l.write_all(data).map_err(err("log"))?;
             }
         }
@@ -96,17 +96,13 @@ impl Image {
 
 impl Raw for Image {
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
-        self.file
-            .read_exact_at(buf, self.offset + offset)
-            .map_err(err("read"))
+        self.file.read_exact_at(buf, self.offset + offset).map_err(err("read"))
     }
     fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
         self.note(b'W', offset, buf)?;
         self.writes += 1;
         self.bytes += buf.len() as u64;
-        self.file
-            .write_all_at(buf, self.offset + offset)
-            .map_err(err("write"))
+        self.file.write_all_at(buf, self.offset + offset).map_err(err("write"))
     }
     fn barrier(&mut self) -> Res<()> {
         self.note(b'|', 0, &[])?;
@@ -114,15 +110,12 @@ impl Raw for Image {
         match self.sync.as_str() {
             "none" => Ok(()),
             #[cfg(target_os = "macos")]
-            "barrier" => match unsafe {
-                libc::fcntl(
-                    std::os::fd::AsRawFd::as_raw_fd(&self.file),
-                    libc::F_BARRIERFSYNC,
-                )
-            } {
-                -1 => Err(err("barrier")(std::io::Error::last_os_error())),
-                _ => Ok(()),
-            },
+            "barrier" => {
+                match unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&self.file), libc::F_BARRIERFSYNC) } {
+                    -1 => Err(err("barrier")(std::io::Error::last_os_error())),
+                    _ => Ok(()),
+                }
+            }
             _ => self.file.sync_all().map_err(err("barrier")),
         }
     }
@@ -180,10 +173,7 @@ impl Finder {
 
     fn tree(&mut self, local: &str, path: &str) -> Res<()> {
         let (up, name) = self.split(path)?;
-        let id = self
-            .v
-            .create(up, name, true)
-            .map_err(|e| format!("{path}: {e}"))?;
+        let id = self.v.create(up, name, true).map_err(|e| format!("{path}: {e}"))?;
         self.seen.insert(path.into(), id);
         let mut all: Vec<_> = fs::read_dir(local).map_err(err(local))?.flatten().collect();
         all.sort_by_key(|e| e.file_name());
@@ -209,7 +199,7 @@ impl Finder {
     fn tick(&mut self) {
         self.done += 1;
         if self.done % self.every == 0 {
-            self.v.disk.commit().unwrap();
+            self.v.sync().unwrap();
         }
     }
 
@@ -261,21 +251,13 @@ impl Finder {
     }
 }
 
-fn run(
-    image: &str,
-    offset: u64,
-    script: &str,
-    sync: &str,
-    log: Option<&str>,
-    every: usize,
-) -> Res<i32> {
+fn run(image: &str, offset: u64, script: &str, sync: &str, log: Option<&str>, every: usize) -> Res<i32> {
     let (mut raw, size) = Image::open(image, offset, true)?;
     raw.sync = sync.into();
     if let Some(l) = log {
         raw.log = Some(BufWriter::new(File::create(l).map_err(err(l))?));
     }
-    let v = Volume::open(Disk::new(raw, size, SECTOR as u32)?, true)
-        .map_err(|e| format!("not opened: {e}"))?;
+    let v = Volume::open(Disk::new(raw, size, SECTOR as u32)?, true).map_err(|e| format!("not opened: {e}"))?;
     let mut f = Finder {
         v,
         seen: HashMap::new(),
@@ -370,12 +352,7 @@ fn parts(log: &str) -> Res<Vec<Vec<Write1>>> {
 }
 
 /// `keep` decides once for every piece of `tear` bytes.
-fn put_sectors(
-    to: &mut HashMap<u64, Vec<u8>>,
-    (at, data): &Write1,
-    tear: u64,
-    mut keep: impl FnMut() -> bool,
-) {
+fn put_sectors(to: &mut HashMap<u64, Vec<u8>>, (at, data): &Write1, tear: u64, mut keep: impl FnMut() -> bool) {
     let (mut piece, mut yes) = (u64::MAX, true);
     for (i, s) in data.chunks(SECTOR as usize).enumerate() {
         let at = at + i as u64 * SECTOR;
@@ -407,9 +384,8 @@ fn files<T: BlockIo>(io: &mut T, id: u64, path: &str, out: &mut BTreeMap<String,
         let mut h = std::hash::DefaultHasher::new();
         let mut at = 0;
         while at < size {
-            let d =
-                read::read_attribute_range(io, e.record_number, AttrType::Data, None, at, 1 << 20)
-                    .map_err(|x| format!("{p}: {x}"))?;
+            let d = read::read_attribute_range(io, e.record_number, AttrType::Data, None, at, 1 << 20)
+                .map_err(|x| format!("{p}: {x}"))?;
             if d.is_empty() {
                 return Err(format!("{p}: shorter than its size"));
             }
@@ -426,9 +402,7 @@ fn kind(f: &F) -> &'static str {
         F::LeakedClusters { .. } => "harmless: clusters lost until chkdsk",
         F::FileNameMissingIndexEntry { .. } => "harmless: a record without a name",
         F::MirrorMismatch { .. } => "mirror differs",
-        F::BadRecord { reason, .. }
-            if reason.contains("marks it in use and its header does not") =>
-        {
+        F::BadRecord { reason, .. } if reason.contains("marks it in use and its header does not") => {
             "harmless: a record taken and not used"
         }
         F::BadRecord { .. } => "BROKEN record",
@@ -447,6 +421,7 @@ fn states(
     image: &str,
     offset: u64,
     log: &str,
+    script: &str,
     seed: u64,
     tear: u64,
     save: Option<(&str, usize)>,
@@ -467,26 +442,23 @@ fn states(
         "",
         &mut before,
     )?;
-    // Files the script itself changed or removed are not "files that were there before".
-    let mut after = BTreeMap::new();
-    let mut all = HashMap::new();
-    parts
-        .iter()
-        .flatten()
-        .for_each(|w| put_sectors(&mut all, w, tear, || true));
-    files(
-        &mut Cut {
-            file: &raw.file,
-            offset,
-            size,
-            kept: &all,
-            last: HashMap::new(),
-        },
-        ROOT,
-        "",
-        &mut after,
-    )?;
-    before.retain(|k, v| after.get(k) == Some(v));
+    // Files the script itself changes or removes are not "files that must survive".
+    let script = fs::read_to_string(script).map_err(err(script))?;
+    let touched: Vec<&str> = script
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|a| matches!(a[0], "rm" | "mv" | "patch" | "cut"))
+        .flat_map(|a| a[1..].to_vec())
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    before.retain(|k, _| {
+        !touched
+            .iter()
+            .any(|t| k.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+    });
+    if before.is_empty() || parts.is_empty() {
+        return Err("nothing to look at".into());
+    }
     println!(
         "{} parts between barriers, {} files must survive",
         parts.len(),
@@ -506,8 +478,7 @@ fn states(
     let save_every = save.map(|(_, n)| parts.len().div_ceil(n));
     for (i, part) in parts.iter().enumerate() {
         let mut last = HashMap::new();
-        part.iter()
-            .for_each(|w| put_sectors(&mut last, w, tear, &mut coin));
+        part.iter().for_each(|w| put_sectors(&mut last, w, tear, &mut coin));
         let mut cut = Cut {
             file: &raw.file,
             offset,
@@ -515,20 +486,28 @@ fn states(
             kept: &kept,
             last,
         };
-        let report = fsck::check_io(&mut cut).map_err(|e| format!("state {i}: {e}"))?;
-        for f in &report.findings {
-            let s = seen
-                .entry(kind(f))
-                .or_insert((0, format!("state {i}: {f:?}")));
-            s.0 += 1;
+        let report = match fsck::check_io(&mut cut) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                seen.entry("BROKEN: cannot be checked")
+                    .or_insert((0, format!("state {i}: {e}")))
+                    .0 += 1;
+                None
+            }
+        };
+        if let Some(report) = &report {
+            for f in &report.findings {
+                let s = seen.entry(kind(f)).or_insert((0, format!("state {i}: {f:?}")));
+                s.0 += 1;
+            }
+            clean += report.findings.is_empty() as usize;
+            // The mark itself is two writes; between them only its copy differs.
+            let real = report
+                .findings
+                .iter()
+                .any(|f| !matches!(f, F::MirrorMismatch { record: 3 }));
+            unmarked += (real && !report.dirty) as usize;
         }
-        clean += report.findings.is_empty() as usize;
-        // The mark itself is two writes; between them only its copy differs.
-        let real = report
-            .findings
-            .iter()
-            .any(|f| !matches!(f, F::MirrorMismatch { record: 3 }));
-        unmarked += (real && !report.dirty) as usize;
         if i % every == 0 {
             let mut now = BTreeMap::new();
             let r = files(&mut cut, ROOT, "", &mut now);
@@ -559,15 +538,15 @@ fn states(
                 }
             }
         }
-        part.iter()
-            .for_each(|w| put_sectors(&mut kept, w, tear, || true));
+        part.iter().for_each(|w| put_sectors(&mut kept, w, tear, || true));
     }
-    println!("states {}: clean {clean}, broken and not marked {unmarked}, old files damaged in {lost} of {} looked at", parts.len(), parts.len().div_ceil(every));
+    println!(
+        "states {}: clean {clean}, broken and not marked {unmarked}, old files damaged in {lost} of {} looked at",
+        parts.len(),
+        parts.len().div_ceil(every)
+    );
     for (k, (n, first)) in &seen {
-        println!(
-            "  {n:5} {k} — {}",
-            first.chars().take(200).collect::<String>()
-        );
+        println!("  {n:5} {k} — {}", first.chars().take(200).collect::<String>());
     }
     let broken = seen.keys().any(|k| k.starts_with("BROKEN"));
     Ok((lost > 0 || unmarked > 0 || broken) as i32)
@@ -576,12 +555,7 @@ fn states(
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
-    let opt = |name: &str, n: usize| {
-        a.iter()
-            .position(|x| *x == name)
-            .and_then(|i| a.get(i + n))
-            .copied()
-    };
+    let opt = |name: &str, n: usize| a.iter().position(|x| *x == name).and_then(|i| a.get(i + n)).copied();
     let r = match a[..] {
         ["run", image, offset, script, ..] => run(
             image,
@@ -591,13 +565,14 @@ fn main() {
             opt("--log", 1),
             opt("--every", 1).map_or(usize::MAX, |s| s.parse().unwrap()),
         ),
-        ["states", image, offset, log, ..] => {
+        ["states", image, offset, log, script, ..] => {
             let save = opt("--save", 1).map(|d| (d, opt("--save", 2).unwrap().parse().unwrap()));
             let num = |name, or| opt(name, 1).map_or(or, |s| s.parse().unwrap());
             states(
                 image,
                 offset.parse().unwrap(),
                 log,
+                script,
                 num("--seed", 1),
                 num("--tear", 4096),
                 save,

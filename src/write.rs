@@ -3145,11 +3145,24 @@ impl IndexBlockAllocator {
             let runs_end = self.ia.runs.last().map_or(0, |r| r.starting_vcn + r.length);
             let block_end = vcn + self.clusters;
             if block_end > runs_end {
-                let need = block_end - runs_end;
+                let least = block_end - runs_end;
+                // A quarter more blocks than there are: a folder that took one
+                // block at a time had a run for every block, and its record no
+                // room for the run list after a few thousand names.
+                let mut need = least.max((mapped_blocks / 4).min(256) * self.clusters);
+                let after = |r: &DataRun| r.lcn.map(|lcn| lcn + r.length);
                 let hint = self
                     .taken
                     .last()
-                    .map_or(self.ia.params.mft_lcn, |&(lcn, n)| lcn + n);
+                    .map(|&(lcn, n)| lcn + n)
+                    .or_else(|| self.ia.runs.last().and_then(after))
+                    .unwrap_or(self.ia.params.mft_lcn);
+                if need > least
+                    && crate::bitmap::find_free_run_io(io, &self.volume_bitmap, need, hint)?
+                        .is_none()
+                {
+                    need = least;
+                }
                 // A dry run takes nothing from the volume's bitmap, so what it found for
                 // the blocks before this one is still free to the search: skip it, or the
                 // one free run is counted for every block and a split that cannot be

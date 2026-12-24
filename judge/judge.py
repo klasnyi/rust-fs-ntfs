@@ -68,7 +68,7 @@ def files(sub, sizes, name):
     os.makedirs(d, exist_ok=True)
     for i, n in enumerate(sizes):
         with open(os.path.join(d, name.format(i)), 'wb') as f:
-            f.write(R.randbytes(n))
+            for i in range(0, n, 1 << 26): f.write(R.randbytes(min(n - i, 1 << 26)))
     return d
 
 
@@ -92,6 +92,8 @@ class Work:
 
     def __init__(self, off):
         self.off, self.lines, self.model = off, [], want(os.path.join(SRC, 'win'), 'Windows')
+        # What Windows wrote has to be somewhere on the disk, unless it was removed.
+        self.old, self.gone = set(self.model.values()), set()
 
     def __call__(self, *line):
         self.lines.append('\t'.join(line))
@@ -106,7 +108,7 @@ class Work:
 
     def rm(self, a):
         self('rm', '/' + a)
-        self.model.pop(a)
+        self.gone.add(self.model.pop(a))
 
     def run(self, stand, *more):
         p = os.path.join(W, 'script.txt')
@@ -167,6 +169,13 @@ def s_photos(w):
     w.put(files('film', [150_000_000], 'фильм.mkv'), 'Кино')
 
 
+def s_large(w):
+    """Its place takes more than 64 KB of "in use" bits; other files take it right after."""
+    w.put(files('big', [2_600_000_000], 'фильм.mkv'), 'Кино')
+    w.rm('Кино/фильм.mkv')
+    w.put(files('after', [90_000_000] * 3, 'после {}.bin'), 'После')
+
+
 def s_damage(w):
     """Calibration: chkdsk must complain about a disk that is broken on purpose."""
     s_tree(w)
@@ -201,26 +210,31 @@ def cut(stand, name, every):
     os.makedirs(saved)
     shutil.copy(IMG, start)
     assert not w.run(stand, '--log', log, '--every', every), 'the run itself was refused'
-    r = run(stand, 'states', start, str(off), log, '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
+    r = run(stand, 'states', start, str(off), log, os.path.join(W, 'script.txt'), '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
     print(r.stdout[:3000], r.stderr)
-    lost = unrepaired = unmarked = 0
+    assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
+    known = set(w.model.values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
+    lost = unrepaired = unmarked = garbage = 0
     for s in sorted(os.listdir(saved)):
         shutil.move(os.path.join(saved, s), IMG)
         v = attach('ReadWrite')
-        marked = 'NOT' not in run('fsutil', 'dirty', 'query', v).stdout.upper()
+        marked = run('fsutil', 'dirty', 'query', v).stdout.strip().endswith('is Dirty')
         c = run('chkdsk', v, '/f', '/x')
         again = run('chkdsk', v, '/f', '/x')
-        got = list(tree(v + '\\').values())
+        now = tree(v + '\\')
+        got = set(now.values())
+        strange = [k for k, h in now.items() if h not in known]
+        garbage += bool(strange)
         detach()
         gone = [k for k, h in old.items() if h not in got]
         lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + (not marked and c.returncode != 0)
-        print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}')
-        if gone: print(problems(c))
-    print(f'VERDICT: old files gone in {lost} states, not repaired {unrepaired}, damaged and not marked {unmarked}')
-    return 2 if lost or unrepaired or unmarked else 0
+        print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
+        if gone or strange or (c.returncode and not marked): print(problems(c))
+    print(f'VERDICT: old files gone in {lost} states, files with garbage in {garbage}, not repaired {unrepaired}, damaged and not marked {unmarked}')
+    return 2 if lost or garbage or unrepaired or unmarked else 0
 
 
-MB = {'photos': 520, 'many': 300, 'folder': 200}
+MB = {'photos': 520, 'large': 3000, 'many': 300, 'folder': 200}
 
 
 def main(stand, name, cluster='4096'):
@@ -256,7 +270,9 @@ def main(stand, name, cluster='4096'):
         sees = c1.returncode and c2.returncode
         print('VERDICT:', 'the judge sees damage' if sees else 'THE JUDGE IS BLIND')
         return 0 if sees else 2
-    damaged = c1.returncode or c2.returncode or wrong or strange or (missing and not refused)
+    lost = len(w.old - w.gone - set(got.values()))
+    if lost: print(f'  {lost} files that Windows wrote are gone')
+    damaged = c1.returncode or c2.returncode or wrong or strange or lost or (missing and not refused)
     print('VERDICT:', 'DAMAGE' if damaged else f'{refused} refused, nothing damaged' if refused else 'clean')
     return 2 if damaged else 1 if refused else 0
 
