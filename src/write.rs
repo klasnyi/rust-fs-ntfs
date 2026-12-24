@@ -8483,13 +8483,19 @@ fn rmdir_unstamped_io<T: BlockIo + ?Sized>(io: &mut T, dir_path: &str) -> Result
 ///
 /// Renaming, moving and removing work on one name. Called first, this keeps
 /// them from leaving behind an alias of a name that is no longer there, which
-/// chkdsk reports for the index and the record alike. The link count stays:
-/// an alias shares its link with the name it shortens (#583).
+/// chkdsk reports for the index and the record alike.
+///
+/// Windows counts the alias among the file's links when it writes one, and
+/// removing the long name of such a file took it for one of two names: the
+/// record stayed in use under the alias alone. A count that includes the
+/// alias goes down with it.
 pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<bool, Error> {
     let (parent_rec, rec, basename) = resolve_parent_and_child_io(io, path, "rename")?;
     refuse_metafile_io(io, rec, &format!("drop the short name of {path}"))?;
     let (_, record) = read_mft_record_io(io, rec)?;
-    let Some(short) = file_names_io(io, rec, &record)?.into_iter().find(|n| {
+    let names = file_names_io(io, rec, &record)?;
+    let counted = usize::from(u16::from_le_bytes([record[0x12], record[0x13]])) == names.len();
+    let Some(short) = names.into_iter().find(|n| {
         n.namespace == DOS_NAMESPACE
             && n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec
             && n.name != basename
@@ -8510,6 +8516,10 @@ pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result
         record[used - loc.attr_length..used].fill(0);
         let left = (used - loc.attr_length) as u32;
         record[0x18..0x1C].copy_from_slice(&left.to_le_bytes());
+        if counted {
+            let links = u16::from_le_bytes([record[0x12], record[0x13]]) - 1;
+            record[0x12..0x14].copy_from_slice(&links.to_le_bytes());
+        }
         Ok(())
     })?;
     Ok(true)
