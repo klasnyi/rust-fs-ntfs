@@ -3,6 +3,8 @@
 #[cfg(target_os = "macos")]
 pub mod device;
 pub mod disk;
+pub mod extras;
 pub mod format;
 pub mod journal;
+pub mod names;
 pub mod volume;

@@ -1,0 +1,194 @@
+//! Extended attributes, marks, symbolic links, the label, and names Windows does not take.
+
+use fs_ntfs::write::file_attr::{HIDDEN, READONLY};
+use fs_ntfs::{fsck, index_io, mft_io, read};
+use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::format::format;
+use ntfs_layer::volume::{Id, Volume, ROOT};
+use std::sync::{Arc, Mutex};
+
+const SIZE: u64 = 32 << 20;
+const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+
+#[derive(Clone)]
+struct Ram(Arc<Mutex<Vec<u8>>>);
+impl Raw for Ram {
+    fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+        b.copy_from_slice(&self.0.lock().unwrap()[o as usize..o as usize + b.len()]);
+        Ok(())
+    }
+    fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+        self.0.lock().unwrap()[o as usize..o as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn open(r: &Ram) -> Volume<Ram> {
+    Volume::open(Disk::new(r.clone(), SIZE, 512).unwrap(), true).unwrap()
+}
+
+fn volume() -> (Volume<Ram>, Ram) {
+    let r = Ram(Arc::new(Mutex::new(vec![0; SIZE as usize])));
+    format(r.clone(), SIZE, 512, "Диск").unwrap();
+    (open(&r), r)
+}
+
+/// Closed, checked and opened again.
+fn again(mut v: Volume<Ram>, r: &Ram) -> Volume<Ram> {
+    v.close().unwrap();
+    let report = fsck::check_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+    assert!(!report.dirty && report.findings.is_empty(), "{:?}", report.findings);
+    open(r)
+}
+
+fn sorted(mut all: Vec<String>) -> Vec<String> {
+    all.sort();
+    all
+}
+
+#[test]
+fn names_windows_does_not_take_come_back_as_they_were() {
+    let (mut v, r) = volume();
+    let names = [
+        "Отчёт: май?.txt",
+        "a\"b*c<d>e|f\\g",
+        "конец.",
+        "пробел ",
+        "...",
+        "строка\nвторая",
+        "обычное.txt",
+    ];
+    for n in names {
+        let id = v.create(ROOT, n, false).unwrap();
+        v.write(id, 0, n.as_bytes()).unwrap();
+    }
+    v.rename(ROOT, "обычное.txt", ROOT, "новое?", false).unwrap();
+    v.link(ROOT, "новое?", ROOT, "второе:").unwrap();
+    v.remove(ROOT, "...").unwrap();
+    let mut v = again(v, &r);
+    let mut want: Vec<_> = names.iter().map(|n| n.to_string()).collect();
+    want.retain(|n| n != "..." && n != "обычное.txt");
+    want.extend(["новое?".into(), "второе:".into()]);
+    let listed = v.list(ROOT).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(sorted(listed), sorted(want));
+    let id = v.find(ROOT, "Отчёт: май?.txt").unwrap();
+    assert_eq!(v.stat(id).unwrap().size, "Отчёт: май?.txt".len() as u64);
+    // What Windows sees has no character it does not take.
+    for e in read::read_dir_entries(&mut v.disk, ROOT).unwrap() {
+        assert!(
+            !e.name.contains(['"', '*', ':', '<', '>', '?', '\\', '|', '\n']) && !e.name.ends_with([' ', '.'])
+                || e.record_number < 16,
+            "{:?}",
+            e.name
+        );
+    }
+}
+
+#[test]
+fn attributes_come_change_and_go() {
+    let (mut v, r) = volume();
+    let folder = v.create(ROOT, "папка", true).unwrap();
+    let file = v.create(folder, "файл", false).unwrap();
+    v.write(file, 0, b"content").unwrap();
+    let value = |i: usize, n: usize| vec![i as u8; n];
+    for id in [ROOT, folder, file] {
+        for (i, n) in [0, 1, 300, 5000, 3_000_000].into_iter().enumerate() {
+            v.set_attribute(id, TAGS, Some(&value(i, n))).unwrap();
+            assert!(v.attribute(id, TAGS).unwrap() == value(i, n), "{n}");
+        }
+        v.set_attribute(id, TAGS, Some(b"short")).unwrap();
+        for i in 0..60 {
+            v.set_attribute(id, &format!("user.{i}"), Some(&value(i, i * 20)))
+                .unwrap();
+        }
+    }
+    let mut v = again(v, &r);
+    let folder = v.find(ROOT, "папка").unwrap();
+    let file = v.find(folder, "файл").unwrap();
+    for id in [ROOT, folder, file] {
+        let mut want: Vec<_> = (0..60).map(|i| format!("user.{i}")).collect();
+        want.push(TAGS.into());
+        assert_eq!(sorted(v.attributes(id).unwrap()), sorted(want));
+        assert_eq!(v.attribute(id, TAGS).unwrap(), b"short");
+        for i in 0..60 {
+            let name = format!("user.{i}");
+            assert!(v.attribute(id, &name).unwrap() == value(i, i * 20));
+            v.set_attribute(id, &name, None).unwrap();
+        }
+        assert_eq!(v.attributes(id).unwrap(), [TAGS]);
+        assert!(v.attribute(id, "user.1").is_err() && v.set_attribute(id, "user.1", None).is_err());
+    }
+    let mut b = [0; 7];
+    v.read(file, 0, &mut b).unwrap();
+    assert_eq!(&b, b"content");
+    again(v, &r);
+}
+
+/// The marks of a file as a listing on Windows takes them: from the folder.
+fn listed(v: &mut Volume<Ram>, folder: Id, name: &str) -> u32 {
+    let (_, record) = mft_io::read_mft_record_io(&mut v.disk, folder & 0xffff_ffff_ffff).unwrap();
+    let e = index_io::find_index_entry(&record, name, None).unwrap().unwrap();
+    let at = e.record_offset + 0x10 + 0x38;
+    u32::from_le_bytes(record[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn a_hidden_file_is_hidden_in_the_listing_too() {
+    let (mut v, r) = volume();
+    let folder = v.create(ROOT, "папка", true).unwrap();
+    let id = v.create(folder, "файл", false).unwrap();
+    v.set_marks(id, HIDDEN | READONLY, 0).unwrap();
+    assert_eq!(v.stat(id).unwrap().file_attributes & 3, HIDDEN | READONLY);
+    assert_eq!(listed(&mut v, folder, "файл") & 3, HIDDEN | READONLY);
+    v.set_marks(id, 0, READONLY).unwrap();
+    assert_eq!(listed(&mut v, folder, "файл") & 3, HIDDEN);
+    v.set_marks(id, 0, HIDDEN).unwrap();
+    assert_eq!(v.stat(id).unwrap().file_attributes & 3, 0);
+    assert_eq!(listed(&mut v, folder, "файл") & 3, 0);
+    again(v, &r);
+}
+
+#[test]
+fn links_lead_where_they_were_made_to() {
+    let (mut v, r) = volume();
+    let folder = v.create(ROOT, "папка", true).unwrap();
+    let all = [
+        "файл",
+        "../другая/й.txt",
+        "/etc/hosts",
+        "c:/не диск?",
+        ".",
+        "a/b/",
+        &"длинная/".repeat(25),
+    ];
+    for (i, t) in all.iter().enumerate() {
+        let id = v.link_to(folder, &format!("ссылка {i}?"), t).unwrap();
+        assert_eq!(v.target(id).unwrap().as_deref(), Some(*t));
+    }
+    // The place it leads to lies in the record of the link, and a longer one does not fit there.
+    assert!(v.link_to(folder, "длинная", &"длинная/".repeat(40)).is_err());
+    assert_eq!(v.list(folder).unwrap().len(), all.len());
+    let mut v = again(v, &r);
+    let folder = v.find(ROOT, "папка").unwrap();
+    for (i, t) in all.iter().enumerate() {
+        let id = v.find(folder, &format!("ссылка {i}?")).unwrap();
+        assert_eq!(v.target(id).unwrap().as_deref(), Some(*t));
+        v.remove(folder, &format!("ссылка {i}?")).unwrap();
+    }
+    assert_eq!(v.target(folder).unwrap(), None);
+    again(v, &r);
+}
+
+#[test]
+fn the_label_changes() {
+    let (mut v, r) = volume();
+    for label in ["Новое имя диска", "", "A", &"й".repeat(32)] {
+        v.set_label(label).unwrap();
+        v = again(v, &r);
+        assert_eq!(v.info().unwrap().label, label);
+    }
+    assert!(v.set_label(&"й".repeat(33)).is_err());
+}

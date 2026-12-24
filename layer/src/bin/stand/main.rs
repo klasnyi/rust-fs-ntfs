@@ -10,6 +10,7 @@
 //! its path is a descriptor the caller has opened, as opening `/dev/fd/N` checks the rights again.
 //! A script has one operation per line, fields split by tabs:
 //!   mkdir P | put LOCAL P | tree LOCAL P | patch P OFFSET LOCAL | cut P SIZE | rm P | mv A B | link A B
+//!   attr P NAME LOCAL | noattr P NAME | marks P ADD REMOVE | symlink TARGET P | label NAME
 //! `states` cuts the run at every barrier, keeps a random part of the writes after it, as a power
 //! cut does (whole pieces of 4096 bytes, or of 512 on the worst disks), and looks at the disk: which files that the script
 //! does not remove or rename are damaged, what is broken. Then it opens the disk as the program on a
@@ -170,6 +171,15 @@ impl Finder {
         Ok((self.folder(up)?, name))
     }
 
+    /// A file or a folder, the root as well.
+    fn item(&mut self, path: &str) -> Res<u64> {
+        if path == "/" {
+            return Ok(ROOT);
+        }
+        let (up, name) = self.split(path)?;
+        self.v.find(up, name).map_err(|e| format!("{path}: {e}"))
+    }
+
     fn put(&mut self, local: &str, path: &str) -> Res<()> {
         let mut f = File::open(local).map_err(err(local))?;
         let (up, name) = self.split(path)?;
@@ -265,6 +275,27 @@ impl Finder {
                 let ((a, n), (b, m)) = (self.split(x)?, self.split(y)?);
                 self.v.link(a, n, b, m).map_err(|e| e.to_string())?;
             }
+            ["attr", p, name, l] => {
+                let (id, value) = (self.item(p)?, fs::read(l).map_err(err(l))?);
+                self.v
+                    .set_attribute(id, name, Some(&value))
+                    .map_err(|e| e.to_string())?;
+            }
+            ["noattr", p, name] => {
+                let id = self.item(p)?;
+                self.v.set_attribute(id, name, None).map_err(|e| e.to_string())?;
+            }
+            ["marks", p, add, remove] => {
+                let id = self.item(p)?;
+                self.v
+                    .set_marks(id, num(add)? as u32, num(remove)? as u32)
+                    .map_err(|e| e.to_string())?;
+            }
+            ["symlink", target, p] => {
+                let (up, name) = self.split(p)?;
+                self.v.link_to(up, name, target).map_err(|e| e.to_string())?;
+            }
+            ["label", name] => self.v.set_label(name).map_err(|e| e.to_string())?,
             _ => return Err(format!("what is '{line}'?")),
         }
         Ok(())

@@ -2,6 +2,7 @@
 
 use crate::disk::{Disk, Map, Raw};
 use crate::journal::Journal;
+use crate::names::{from_disk, to_disk};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
@@ -17,7 +18,7 @@ pub const ROOT: Id = read::ROOT_RECORD_NUMBER;
 /// The kind of a name that Windows made up as the short one of another.
 const SHORT: u8 = 2;
 
-type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = std::result::Result<T, Error>;
 
 pub struct Info {
     pub total: u64,
@@ -191,7 +192,7 @@ impl<R: Raw> Volume<R> {
 
     /// One operation: done whole or not at all. The first one marks the volume "not closed",
     /// so that a computer which gets it after a break knows to check it.
-    fn change<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
+    pub(crate) fn change<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
         if !self.writable {
             return Err(Error::refused("the volume is open for reading only"));
         }
@@ -233,7 +234,7 @@ impl<R: Raw> Volume<R> {
     }
 
     /// The record of an item that is still the same item.
-    fn record(&mut self, id: Id) -> Result<u64> {
+    pub(crate) fn record(&mut self, id: Id) -> Result<u64> {
         let record = id & 0xffff_ffff_ffff;
         if id != ROOT && id_of(&mut self.disk, record)? != id {
             return Err(Error::not_found("the file is gone"));
@@ -241,7 +242,8 @@ impl<R: Raw> Volume<R> {
         Ok(record)
     }
 
-    fn path(&self, folder: Id, name: &str) -> Result<String> {
+    /// Names inside, here and in `items`, are those on the disk.
+    pub(crate) fn path(&self, folder: Id, name: &str) -> Result<String> {
         if name.is_empty() || name.contains('/') {
             return Err(Error::invalid(format!("the name '{name}'")));
         }
@@ -255,7 +257,7 @@ impl<R: Raw> Volume<R> {
         Ok(path)
     }
 
-    fn place(&self, id: Id) -> Result<&(Id, String)> {
+    pub(crate) fn place(&self, id: Id) -> Result<&(Id, String)> {
         self.items
             .get(&id)
             .ok_or_else(|| Error::not_found(format!("item {id:#x} was not looked up")))
@@ -267,8 +269,16 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn find(&mut self, folder: Id, name: &str) -> Result<Id> {
-        let id = self.find_path(&self.path(folder, name)?)?;
-        self.items.insert(id, (folder, name.to_string()));
+        let name = to_disk(name);
+        let id = self.find_path(&self.path(folder, &name)?)?;
+        self.items.insert(id, (folder, name));
+        Ok(id)
+    }
+
+    /// An item just made.
+    pub(crate) fn known(&mut self, record: u64, folder: Id, name: String) -> Result<Id> {
+        let id = id_of(&mut self.disk, record)?;
+        self.items.insert(id, (folder, name));
         Ok(id)
     }
 
@@ -286,6 +296,7 @@ impl<R: Raw> Volume<R> {
         let record = self.record(folder)?;
         let mut all = read::read_dir_entries(&mut self.disk, record)?;
         all.retain(read::listed_to_hosts);
+        all.iter_mut().for_each(|e| e.name = from_disk(&e.name));
         Ok(all)
     }
 
@@ -319,21 +330,20 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn create(&mut self, folder: Id, name: &str, is_folder: bool) -> Result<Id> {
-        let path = self.path(folder, name)?;
+        let name = to_disk(name);
+        let path = self.path(folder, &name)?;
         let parent = &path[..path.len() - name.len()];
         let make = if is_folder {
             write::mkdir_io
         } else {
             write::create_file_io
         };
-        let record = self.change(|d| make(d, parent, name))?;
-        let id = id_of(&mut self.disk, record)?;
-        self.items.insert(id, (folder, name.to_string()));
-        Ok(id)
+        let record = self.change(|d| make(d, parent, &name))?;
+        self.known(record, folder, name)
     }
 
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
-        let path = self.path(folder, name)?;
+        let path = self.path(folder, &to_disk(name))?;
         let id = self.find_path(&path)?;
         self.change(|d| remove(d, &path))?;
         self.forget(id);
@@ -370,6 +380,7 @@ impl<R: Raw> Volume<R> {
 
     /// Rename or move. With `replace`, a file or an empty folder in the way is replaced.
     pub fn rename(&mut self, folder: Id, name: &str, to: Id, new: &str, replace: bool) -> Result<()> {
+        let (name, new) = (&to_disk(name), &to_disk(new)[..]);
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
         let id = self.find_path(&from)?;
         let gone = match self.find_path(&dest) {
@@ -416,6 +427,7 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn link(&mut self, folder: Id, name: &str, to: Id, new: &str) -> Result<()> {
+        let (name, new) = (&to_disk(name), &to_disk(new)[..]);
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
         self.change(|d| write::link_io(d, &from, &dest[..dest.len() - new.len()], new))
     }

@@ -1207,13 +1207,15 @@ pub(crate) fn keep_duplicated_sizes(new: &mut [u8], old: &[u8]) -> Result<(), Er
     Ok(())
 }
 
-/// Set only READONLY in an index key, returning its previous bit for undo.
-/// The native six-stage FILE_NAME capture establishes this eager bit (#629).
-pub(crate) fn set_index_entry_readonly(
+/// Change the bits of `change` in the file attributes of an index key,
+/// returning what undoes it. The native six-stage FILE_NAME capture
+/// establishes READONLY as eager (#629); a listing on Windows hides a file
+/// by these attributes, not by those of its record.
+pub(crate) fn set_index_entry_attributes(
     buf: &mut [u8],
     entry: &IndexEntryLocation,
-    readonly: bool,
-) -> Result<bool, Error> {
+    change: crate::write::FileAttributesChange,
+) -> Result<crate::write::FileAttributesChange, Error> {
     const ATTRIBUTES: usize = 0x38;
     let start = entry.record_offset + IE_KEY_START + ATTRIBUTES;
     let end = start + 4;
@@ -1224,10 +1226,12 @@ pub(crate) fn set_index_entry_readonly(
         return Err(Error::io("index key too short for FILE_NAME attributes"));
     }
     let old = u32::from_le_bytes(buf[start..end].try_into().unwrap());
-    let bit = crate::write::file_attr::READONLY;
-    let new = if readonly { old | bit } else { old & !bit };
+    let new = (old | change.add) & !change.remove;
     buf[start..end].copy_from_slice(&new.to_le_bytes());
-    Ok(old & bit != 0)
+    Ok(crate::write::FileAttributesChange {
+        add: old & !new,
+        remove: new & !old,
+    })
 }
 
 /// Set or clear `FILE_ATTRIBUTE_REPARSE_POINT` in the duplicated file

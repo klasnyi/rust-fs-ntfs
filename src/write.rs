@@ -505,7 +505,12 @@ pub fn set_file_attributes_io<T: BlockIo + ?Sized>(
     change: FileAttributesChange,
 ) -> Result<(), Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    if (change.add | change.remove) & file_attr::READONLY == 0 {
+    let listed = file_attr::READONLY | file_attr::HIDDEN | file_attr::SYSTEM;
+    let in_index = FileAttributesChange {
+        add: change.add & listed,
+        remove: change.remove & listed,
+    };
+    if in_index.add | in_index.remove == 0 {
         return set_file_attributes_by_record_number_io(io, rec, change);
     }
     // Windows capture 38839252064: readonly is eager in the addressed
@@ -524,13 +529,12 @@ pub fn set_file_attributes_io<T: BlockIo + ?Sized>(
         .ok_or_else(|| Error::io("parent has no $I30 index"))?;
     let (mut node, entry) = index_entry_io(io, parent, Some(rec), flags, name, &upcase)?
         .ok_or_else(|| Error::io("readonly directory entry not found"))?;
-    let readonly = change.add & file_attr::READONLY != 0;
-    let old_readonly = index_io::set_index_entry_readonly(&mut node, &entry, readonly)?;
+    let undo = index_io::set_index_entry_attributes(&mut node, &entry, in_index)?;
     set_file_attributes_by_record_number_io(io, rec, change)?;
-    if let Err(cause) = set_entry_readonly_io(io, parent, rec, name, readonly, &upcase) {
+    if let Err(cause) = set_entry_attributes_io(io, parent, rec, name, in_index, &upcase) {
         // Restore both words even if the index write failed after partial I/O.
         // Report a failed undo rather than silently publishing inconsistent SI.
-        let index_undo = set_entry_readonly_io(io, parent, rec, name, old_readonly, &upcase);
+        let index_undo = set_entry_attributes_io(io, parent, rec, name, undo, &upcase);
         let record_undo = update_mft_record_io(io, rec, |record| {
             record.copy_from_slice(&before);
             Ok(())
@@ -542,21 +546,21 @@ pub fn set_file_attributes_io<T: BlockIo + ?Sized>(
     Ok(())
 }
 
-/// Change only the addressed key's readonly bit, without moving any index
+/// Change only the addressed key's file attributes, without moving any index
 /// entry, changing a child pointer, or updating another hard-link name.
-fn set_entry_readonly_io<T: BlockIo + ?Sized>(
+fn set_entry_attributes_io<T: BlockIo + ?Sized>(
     io: &mut T,
     parent: u64,
     rec: u64,
     name: &str,
-    readonly: bool,
+    change: FileAttributesChange,
     upcase: &crate::upcase::UpcaseTable,
 ) -> Result<(), Error> {
     let patch = |node: &mut [u8], entry: index_io::IndexEntryLocation| {
         if entry.file_record_number != rec {
             return Err(Error::io("readonly index entry points at another record"));
         }
-        index_io::set_index_entry_readonly(node, &entry, readonly).map(|_| ())
+        index_io::set_index_entry_attributes(node, &entry, change).map(|_| ())
     };
     let (_, record) = read_mft_record_io(io, parent)?;
     if index_io::find_index_entry(&record, name, Some(upcase))?.is_some() {

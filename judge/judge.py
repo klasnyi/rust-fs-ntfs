@@ -203,6 +203,47 @@ def s_logbody(w):
     s_tree(w)
 
 
+def s_extras(w):
+    """What a Mac adds to files: attributes (tags of Finder), marks, links, names Windows does not take, a new label."""
+    s_tree(w)
+    names = sorted(k for k in w.model if k.startswith('Windows/'))
+    d = files('attr', [10, 700, 5000, 200_000], '{}'); bits = [open(os.path.join(d, str(i)), 'rb').read() for i in range(4)]
+    w.attrs, w.marks, w.links, w.label = {}, {}, {}, 'Новое имя'
+    def attr(k, name, i):
+        w('attr', '/' + k, name, os.path.join(SRC, 'attr', str(i))); w.attrs[k, name] = bits[i]
+    tags = 'com.apple.metadata:_kMDItemUserTags'
+    for i, k in enumerate(names[:24]):
+        attr(k, tags, i % 4)
+        if i % 3 == 0: attr(k, tags, (i + 1) % 4)
+        if i % 4 == 0: attr(k, 'user.note', 0); attr(k, 'user.big', 3)
+        if i % 8 == 0: w('noattr', '/' + k, 'user.big'); del w.attrs[k, 'user.big']
+    for i in range(30): attr(names[30], f'user.{i}', i % 3)
+    attr('Windows', tags, 0)
+    for i, k in enumerate(names[40:46]):
+        w.marks[k] = 1 + i % 3; w('marks', '/' + k, str(w.marks[k]), '0')
+    w('marks', '/' + names[45], '0', '2'); w.marks[names[45]] &= 1
+    for name, k in (('ссылка', names[1]), ('Дерево/ссылка: вторая', names[2])):
+        to = '../' * name.count('/') + k
+        w('symlink', to, '/' + name); w.links[name.replace(':', '\uf022')] = to; w.model[name.replace(':', '\uf022')] = w.model[k]
+    odd = files('odd', [1234], 'x')
+    w('put', os.path.join(odd, 'x'), '/Отчёт: май?.'); w.model['Отчёт\uf022 май\uf025\uf029'] = digest(os.path.join(odd, 'x'))
+    w('label', w.label)
+
+
+def extras_in_windows(w, v):
+    """What of it Windows sees otherwise than it was made. The marks are those of a listing, as in Explorer."""
+    import ctypes
+    wrong, name = [], ctypes.create_unicode_buffer(261)
+    for (k, a), value in w.attrs.items():
+        with open(f'{v}\\{k.replace("/", chr(92))}:{a.replace(":", chr(0xf022))}', 'rb') as f:
+            if f.read() != value: wrong.append((k, a))
+    seen = {f'Windows/{e.name}': e.stat(follow_symlinks=False).st_file_attributes & 3 for e in os.scandir(v + '\\Windows')}
+    wrong += [(k, n, seen[k]) for k, n in w.marks.items() if seen[k] != n]
+    wrong += [(k, os.readlink(f'{v}\\{k}')) for k, to in w.links.items() if os.readlink(f'{v}\\{k}') != to.replace('/', '\\')]
+    ctypes.windll.kernel32.GetVolumeInformationW(v + '\\', name, 261, None, None, None, None, 0)
+    return wrong + ([('label', name.value)] if name.value != w.label else [])
+
+
 def s_photos(w):
     """The disk is nearly full, so the film gets the holes that the deleted photos left."""
     w.put(files('p', [R.randrange(100_000, 500_000) for _ in range(1500)], 'IMG_{:04}.jpg'), 'Фото')
@@ -454,6 +495,7 @@ def main(stand, name, cluster='4096'):
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)
     got = tree(v + '\\')
+    extras = extras_in_windows(w, v) if name == 'extras' else []
     detach()
     v = attach('ReadWrite')
     try:
@@ -479,7 +521,8 @@ def main(stand, name, cluster='4096'):
     # A file that was not refused itself has to be somewhere, whatever else was refused.
     lost = len((w.old - w.gone | {h for h in m.values() if h}) - set(got.values()))
     if lost: print(f'  {lost} files are gone')
-    damaged = c1.returncode or c2.returncode or wrong or strange or lost or (missing and not refused)
+    if extras: print('extras are not as they were made:', extras[:9])
+    damaged = extras or c1.returncode or c2.returncode or wrong or strange or lost or (missing and not refused)
     print('VERDICT:', 'DAMAGE' if damaged else f'{refused} refused, nothing damaged' if refused else 'clean')
     return 2 if damaged else 1 if refused else 0
 
