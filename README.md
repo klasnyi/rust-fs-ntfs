@@ -185,12 +185,19 @@ are documented there.
 Release highlights in reverse chronological order. See [CHANGELOG.md](CHANGELOG.md)
 for the complete release history.
 
+### 2026-12-22 — 0.13.0
+
+- The release attaches the command-line tools for Windows, on x86_64 and
+  arm64, as zips.
+- The C ABI is behind an `ffi` feature, off by default: a consumer of the
+  static library or `include/fs_ntfs.h` builds with `--features ffi`.
+
 ### 2026-12-18 — 0.12.0
 
 - A directory can move into another directory, keeping its record and
   children; a move into itself or below itself is refused.
 - The release attaches linux-arm64 command-line tarballs beside
-  darwin-arm64 and linux-x86_64, and the Windows zips.
+  darwin-arm64 and linux-x86_64.
 
 ### 2026-12-16 — 0.11.0
 
@@ -284,52 +291,6 @@ for the complete release history.
   (arm64) and Linux (x86_64).
 - The `mkfs_ntfs` cargo target is gone; the formatter is the `mkfs`
   tool of `rust-fs-ntfs`.
-
-### 2026-09-27 — 0.5.0
-
-- **Breaking:** `fs_ntfs_readlink` follows the readlink contract shared
-  by every driver in the family. Success returns the target's length,
-  not counting the NUL; a short buffer is `ERANGE` with nothing written;
-  a path that is not a link, or a NULL argument, is `EINVAL`. Callers
-  that test `== 0` for success must switch to `>= 0`.
-- **Breaking (Rust API):** `idx_block::vcn_to_disk_offset` takes a third
-  argument, and `index_io::IndexEntryLocation` gains a required field.
-- The read and write paths are bounded against the volume: offsets,
-  run ends, index blocks and allocations are checked before they are
-  used, and a failure after an allocation gives the clusters back.
-- `$ATTRIBUTE_LIST` is consulted before the base record, index lookups
-  collate the way the index is ordered, and a WOF-compressed file is
-  refused by the Rust API as well as the C ABI, rather than read back
-  as zeros.
-- mkfs system streams carry valid headers and the measured namespace,
-  `$MFTMirr` declares the four records it holds, and a volume-label
-  change refreshes it.
-- The fuzz harness runs and covers more decoders; the test tiers print
-  a verdict rather than a transcript.
-
-### 2026-09-06 — 0.4.0
-
-- `mkfs.ntfs` ships as its own binary, sharing the formatter with the
-  subcommand rather than duplicating it.
-- An index edit stays inside the index it is editing. For an
-  `$INDEX_ROOT` the buffer is the whole MFT record and the index lives
-  in one attribute's resident value; the shift and the zero-fill were
-  bounded by the record, so they ranged over every other attribute and
-  the shredded record was written back reporting success.
-- Removing or inserting an index entry consults `IE_FLAG_HAS_SUBNODE`.
-  An entry may carry a child VCN, and shifting it away orphaned the
-  whole subtree — invisible to this crate's own reader, which scans
-  rather than descends, and visible to chkdsk.
-- A file's runs may not free the volume's own clusters. `unlink` and
-  `truncate` pushed every run into the bitmap bounded only by
-  `$Bitmap`'s own size, so a record whose runs overlap `$MFT` freed
-  live system clusters.
-- A write offset is checked against the volume before anything is
-  written.
-- The driver is bounded against the bytes it is handed at the trust
-  boundary: MFT record validation, on-disk lengths used as allocation
-  sizes, an unclamped `$LogFile` fill, index-entry name walks, and two
-  bitmap walks that could fail to terminate.
 
 ## License
 
@@ -514,7 +475,7 @@ Plain `mkdir` still needs PATH's parent to exist.
 Reports are JSON on stdout (`--text` for people); a failure is
 `{"error": "...", "code": N}` on stderr, `N` being the exit status. A
 release attaches `rust-fs-ntfs-<version>-<platform>.tar.gz` for macOS arm64
-and Linux x86_64, laid out as an install prefix (`bin/`,
+and Linux x86_64 and arm64, and a `.zip` for Windows x86_64 and arm64, laid out as an install prefix (`bin/`,
 `share/man`, the zsh, bash and fish completions, `share/rust-fs-ntfs/CAVEATS`,
 the licences).
 
