@@ -319,7 +319,7 @@ def s_packed(w):
     for k, kind in enumerate(kinds):
         at = lambda i: f'{kind}/{i:02}.bin'
         for i in range(16): w('same', os.path.join(SRC, kind, f'{i:02}.bin'), '/' + at(i))
-        if k > 1: w.no += 14
+        w.no += [0, 0, 16, 14][k]  # what is encrypted is not read, however small; so little is not compressed like a program
         for f in sorted(os.listdir(new)): w('put', os.path.join(new, f), f'/{kind}/{f}')
         w.model |= want(new, kind)
         # Refused, and the files stay as they were.
