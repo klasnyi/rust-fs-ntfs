@@ -161,12 +161,20 @@ impl Journal {
     }
 
     /// The last changes written down, if every sector still holds what it held before them or
-    /// holds them already; otherwise somebody else has worked with the disk.
-    pub fn last<R: Raw>(&mut self, raw: &mut R) -> Result<Option<Vec<Change>>> {
+    /// holds them already; otherwise somebody else has worked with the disk. The first sector of
+    /// a volume never changes.
+    pub fn last<R: Raw>(&mut self, raw: &mut R, size: u64) -> Result<Option<Vec<Change>>> {
         let (a, b) = (self.record(raw, 0)?, self.record(raw, 1)?);
         let Some((number, changes)) = [a, b].into_iter().flatten().max_by_key(|r| r.0) else {
             return Ok(None);
         };
+        let sector = self.sector as u64;
+        if changes
+            .iter()
+            .any(|c| c.at == 0 || c.at % sector != 0 || c.at > size - sector)
+        {
+            return Ok(None);
+        }
         for c in changes.iter().filter(|c| c.before != ANY) {
             let mut now = vec![0; self.sector];
             raw.read(c.at, &mut now)?;

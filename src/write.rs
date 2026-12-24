@@ -9867,7 +9867,23 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
         &node[entry.record_offset..entry.record_offset + entry.length],
     )?;
 
-    if indexed {
+    // The swap in a resident $INDEX_ROOT. The table loaded at the top of
+    // this function serves both halves: the lookup that finds the old entry
+    // and the collated insert of the new one.
+    let swap = |record: &mut [u8]| {
+        let old_entry = index_io::find_index_entry(record, &old_basename, Some(&upcase))?
+            .ok_or_else(|| Error::not_found(format!("old entry '{old_basename}' not found")))?;
+        index_io::remove_index_entry(record, &old_entry, index_io::BlockKind::IndexRoot)?;
+        index_io::insert_entry_into_index_root_with_collation(
+            record,
+            &new_entry_bytes,
+            new_basename,
+            Some(&upcase),
+        )
+    };
+    // A longer name may not fit in the directory's record. Its index then
+    // goes to blocks of its own, as when a file is created there.
+    if indexed || swap(&mut parent_record_bytes.clone()).is_err() {
         let (node, entry) = index_entry_io(
             io,
             parent_rec,
@@ -9930,21 +9946,8 @@ fn rename_replace_unstamped_io<T: BlockIo + ?Sized>(
     // `parent_record_bytes` was read above and nothing has written to
     // the parent since, so it is the pre-step-1 state.
 
-    // 1) Swap the parent's $INDEX_ROOT entry. The table loaded at the
-    // top of this function serves both halves: the lookup that finds
-    // the old entry and the collated insert of the new one, which had
-    // been loading it a second time.
-    update_mft_record_io(io, parent_rec, |record| {
-        let old_entry = index_io::find_index_entry(record, &old_basename, Some(&upcase))?
-            .ok_or_else(|| Error::not_found(format!("old entry '{old_basename}' not found")))?;
-        index_io::remove_index_entry(record, &old_entry, index_io::BlockKind::IndexRoot)?;
-        index_io::insert_entry_into_index_root_with_collation(
-            record,
-            &new_entry_bytes,
-            new_basename,
-            Some(&upcase),
-        )
-    })?;
+    // 1) Swap the parent's $INDEX_ROOT entry.
+    update_mft_record_io(io, parent_rec, swap)?;
 
     // 2) Update the file's own $FILE_NAME attribute(s).
     if let Err(step_two) = rename_file_name_io(
@@ -10180,12 +10183,9 @@ fn rename_file_name_io<T: BlockIo + ?Sized>(
     let (_, record) = read_mft_record_io(io, file_rec)?;
     if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_none() {
         let done = update_mft_record_io(io, file_rec, &rename);
-        // A file in many pieces has no room for a longer name in its record.
-        let data = attr_io::find_attribute(&record, AttrType::Data, None);
+        // No room for a longer name in the record: it goes to another one.
         match done {
-            Err(e)
-                if e.contains("exceeds record capacity")
-                    && data.is_some_and(|a| !a.is_resident) => {}
+            Err(e) if e.contains("exceeds record capacity") => {}
             done => return done,
         }
     }

@@ -238,3 +238,86 @@ fn another_link_of_a_pair_moves_to_another_folder() {
     v.rename(DIR, OTHER, folder, OTHER, false).unwrap();
     assert_eq!(names(&mut v, LONG).len(), 3);
 }
+
+/// The record is full of names, and the content is too short to make room by moving out.
+#[test]
+fn a_short_file_with_many_names_takes_a_longer_one() {
+    let mut refused = Vec::new();
+    for size in [0, 1, 30, 60, 100, 300] {
+        for names in 1..8 {
+            let mut v = volume();
+            let id = v.create(DIR, "короткое", false).unwrap();
+            v.write(id, 0, &vec![7; size]).unwrap();
+            for i in 0..names {
+                v.link(DIR, "короткое", DIR, &format!("{} {i}", "имя ".repeat(20)))
+                    .unwrap();
+            }
+            let long = "длинное ".repeat(20) + "имя";
+            if let Err(e) = v.rename(DIR, "короткое", DIR, &long, false) {
+                refused.push(format!("{size} bytes, {names} names: {e}"));
+                continue;
+            }
+            let id = v.find(DIR, &long).unwrap();
+            let mut b = vec![0; size + 1];
+            assert_eq!(v.read(id, 0, &mut b).unwrap(), size);
+            assert!(b[..size].iter().all(|b| *b == 7));
+            v.close().unwrap();
+            let report = fsck::check_io(&mut v.disk).unwrap();
+            assert!(
+                report.findings.is_empty(),
+                "{size} bytes, {names} names: {:?}",
+                report.findings
+            );
+        }
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// Names of all lengths come, change and go, so every node of the folder is full at some moment.
+#[test]
+fn a_folder_with_names_of_all_lengths_refuses_nothing() {
+    let mut refused = Vec::new();
+    for seed in 1..=12u64 {
+        let mut x = seed * 7919;
+        let mut dice = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut v = volume();
+        let mut all: Vec<String> = Vec::new();
+        for i in 0..1500 {
+            let new = format!(
+                "{}{i}",
+                "имя".repeat(dice(if seed % 3 == 0 { 70 } else { 20 }) as usize)
+            );
+            let one = dice(all.len().max(1) as u64) as usize;
+            // The folder grows, then only shrinks.
+            let (what, done) = match dice(if i < 700 { 6 } else { 2 }) {
+                _ if all.is_empty() => ("create", v.create(DIR, &new, false).map(|_| all.push(new.clone()))),
+                0 => ("remove", v.remove(DIR, &all[one]).map(|()| drop(all.swap_remove(one)))),
+                1 | 2 => (
+                    "rename",
+                    v.rename(DIR, &all[one], DIR, &new, false)
+                        .map(|()| all[one] = new.clone()),
+                ),
+                _ => ("create", v.create(DIR, &new, false).map(|_| all.push(new.clone()))),
+            };
+            if let Err(e) = done {
+                refused.push(format!("seed {seed}, {i}, {what}, {} names: {e}", all.len()));
+            }
+        }
+        let mut there: Vec<_> = v.list(DIR).unwrap().into_iter().map(|e| e.name).collect();
+        there.sort();
+        all.sort();
+        assert!(there == all, "seed {seed}");
+        v.close().unwrap();
+        let report = fsck::check_io(&mut v.disk).unwrap();
+        assert!(report.findings.is_empty(), "seed {seed}: {:?}", report.findings);
+    }
+    assert!(
+        refused.is_empty(),
+        "{} refused, first {:?}",
+        refused.len(),
+        &refused[..refused.len().min(5)]
+    );
+}

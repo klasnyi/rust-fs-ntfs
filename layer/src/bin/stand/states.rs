@@ -371,5 +371,5 @@ pub fn states(
         println!("  {n:5} {k} — {}", first.chars().take(200).collect::<String>());
     }
     let broken = seen.keys().any(|k| k.starts_with("BROKEN"));
-    Ok((lost > 0 || unmarked > 0 || broken) as i32)
+    Ok((lost > 0 || unmarked > 0 || helpless > 0 || broken) as i32)
 }

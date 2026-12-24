@@ -31,6 +31,20 @@ impl Raw for Device {
     }
 }
 
+/// How long the open partition is; an error for anything that is not a disk.
+fn size(file: &File) -> Result<u64, String> {
+    let (mut block, mut count) = (0u32, 0u64);
+    // DKIOCGETBLOCKSIZE and DKIOCGETBLOCKCOUNT from <sys/disk.h>.
+    let done = unsafe {
+        libc::ioctl(file.as_raw_fd(), 0x4004_6418, &mut block) == 0
+            && libc::ioctl(file.as_raw_fd(), 0x4008_6419, &mut count) == 0
+    };
+    match done {
+        true => Ok(u64::from(block) * count),
+        false => Err(format!("not a disk: {}", std::io::Error::last_os_error())),
+    }
+}
+
 /// Formats the partition open for reading and writing as `fd`, `size` bytes long. 0: done. 1: not
 /// done, and `message` says why, cut to `room` bytes with the closing zero. `fd` stays open.
 ///
@@ -47,8 +61,9 @@ pub unsafe extern "C" fn disks_format_ntfs(
 ) -> c_int {
     let label = CStr::from_ptr(label).to_string_lossy();
     let device = Device(ManuallyDrop::new(File::from_raw_fd(fd)));
-    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::format::format(device, size, sector, &label).map_err(|e| e.to_string())
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self::size(&device.0)? {
+        n if n == size => crate::format::format(device, size, sector, &label).map_err(|e| e.to_string()),
+        n => Err(format!("the partition is {n} bytes long, not {size}")),
     }));
     let why = match done {
         Ok(Ok(())) => return 0,

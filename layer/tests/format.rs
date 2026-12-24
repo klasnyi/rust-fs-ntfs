@@ -109,3 +109,22 @@ fn the_map_of_used_blocks_is_as_windows_keeps_it() {
         );
     }
 }
+
+/// A wrong descriptor costs nobody a file: this one is not a disk.
+#[test]
+#[cfg(target_os = "macos")]
+fn only_a_disk_is_formatted_from_swift() {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join(format!("disks-{}", std::process::id()));
+    std::fs::write(&path, [7; 100_000]).unwrap();
+    let file = std::fs::File::options().read(true).write(true).open(&path).unwrap();
+    let mut why = [0 as std::ffi::c_char; 200];
+    let done = unsafe {
+        ntfs_layer::device::disks_format_ntfs(file.as_raw_fd(), 64 << 20, 512, c"A".as_ptr(), why.as_mut_ptr(), 200)
+    };
+    let left = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(done == 1 && left == [7; 100_000], "the file was written");
+    let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
+    assert!(why.starts_with("not a disk"), "{why}");
+}

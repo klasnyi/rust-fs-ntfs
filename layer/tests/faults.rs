@@ -78,7 +78,10 @@ impl Ram {
         usize::MAX - self.0.lock().unwrap().left
     }
     fn open(&self, writable: bool) -> Result<Volume<Ram>, String> {
-        Volume::open(Disk::new(self.clone(), SIZE, 512)?, writable).map_err(|e| e.to_string())
+        self.open_by(512, writable)
+    }
+    fn open_by(&self, sector: u32, writable: bool) -> Result<Volume<Ram>, String> {
+        Volume::open(Disk::new(self.clone(), SIZE, sector)?, writable).map_err(|e| e.to_string())
     }
 }
 
@@ -219,10 +222,14 @@ fn after_a_failed_write_no_place_gets_two_files() {
 /// Record 3 and its copy tell whether the volume is closed; Windows compares them.
 #[test]
 fn a_cut_while_the_mark_goes_leaves_no_copy_behind() {
+    [512, 4096].into_iter().for_each(cut_while_the_mark_goes);
+}
+
+fn cut_while_the_mark_goes(sector: u32) {
     let start = empty();
     let mut tried = 0;
     let work = |r: &Ram| {
-        let Ok(mut v) = r.open(true) else { return };
+        let Ok(mut v) = r.open_by(sector, true) else { return };
         if let Ok(id) = v.create(ROOT, "file", false) {
             let _ = v.write(id, 0, &[1; 3000]);
         }
@@ -235,17 +242,20 @@ fn a_cut_while_the_mark_goes_leaves_no_copy_behind() {
         cut.power(n, false);
         work(&cut);
         let again = Ram::new(cut.data());
-        let open = again.count(|| drop(again.open(true)));
+        let open = again.count(|| drop(again.open_by(sector, true)));
         for m in 0..open {
             let r = Ram::new(cut.data());
             r.power(m, false);
-            let _ = r.open(true);
+            let _ = r.open_by(sector, true);
             r.power(usize::MAX, false);
-            drop(r.open(true).unwrap_or_else(|e| panic!("cut at {n}, then at {m}: {e}")));
+            drop(
+                r.open_by(sector, true)
+                    .unwrap_or_else(|e| panic!("sector {sector}, cut at {n}, then at {m}: {e}")),
+            );
             let report = fsck::check_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
             assert!(
                 !report.dirty && report.findings.is_empty(),
-                "cut at {n}, then at {m}: {:?}",
+                "sector {sector}, cut at {n}, then at {m}: {:?}",
                 report.findings
             );
             tried += 1;
@@ -281,4 +291,149 @@ fn files_are_read_when_the_log_cannot_be() {
     let mut b = [0; 4];
     d.read_exact_at(record as u64, &mut b).unwrap();
     assert_eq!(&b, b"FILE", "the record was found");
+}
+
+/// Another program closed the disk after the power cut and worked with it, and does not know our
+/// journal: what we had begun is its business no more.
+#[test]
+fn a_disk_somebody_else_has_closed_is_not_changed_by_the_journal() {
+    let start = empty();
+    let mut v = start.open(true).unwrap();
+    v.create(ROOT, "old", false).unwrap();
+    v.close().unwrap();
+    let work = |r: &Ram| {
+        let Ok(mut v) = r.open(true) else { return };
+        for i in 0..5 {
+            if let Ok(id) = v.create(ROOT, &format!("{i}"), false) {
+                let _ = v.write(id, 0, &[1; 3000]);
+            }
+        }
+        let _ = v.close();
+    };
+    let whole = Ram::new(start.data());
+    let writes = whole.count(|| work(&whole));
+    let mut tried = 0;
+    for n in 0..writes {
+        let r = Ram::new(start.data());
+        r.power(n, false);
+        work(&r);
+        r.power(usize::MAX, false);
+        let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+        if !fsck::clear_dirty_io(&mut d).unwrap() {
+            continue;
+        }
+        d.commit().unwrap();
+        let names = |v: &mut Volume<Ram>| v.list(ROOT).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+        let log = start.data().windows(4).position(|w| w == b"RSTR").unwrap() + (16 << 10);
+        let mut bare = r.data();
+        bare[log..log + (3 << 20)].fill(0);
+        let seen = names(&mut Ram::new(bare).open(false).unwrap());
+        assert_eq!(names(&mut r.open(true).unwrap()), seen, "cut at {n}");
+        tried += 1;
+    }
+    assert!(tried > 5, "{tried}");
+}
+
+#[test]
+fn a_cut_after_a_failed_write_leaves_the_disk_writable() {
+    let start = empty();
+    let mut v = start.open(true).unwrap();
+    v.create(ROOT, "old", false).unwrap();
+    v.close().unwrap();
+    let work = |r: &Ram| {
+        let Ok(mut v) = r.open(true) else { return };
+        for i in 0..3 {
+            if let Ok(id) = v.create(ROOT, &format!("{i}"), false) {
+                let _ = v.write(id, 0, &[1; 3000]);
+            }
+            let _ = v.sync();
+        }
+    };
+    let whole = Ram::new(start.data());
+    let writes = whole.count(|| work(&whole));
+    for fail in 0..writes {
+        let r = Ram::new(start.data());
+        r.power(fail, true);
+        r.0.lock().unwrap().log.clear();
+        work(&r);
+        let log = std::mem::take(&mut r.0.lock().unwrap().log);
+        // The power goes off at a barrier; of what was written after the last one some is lost.
+        let (mut disk, mut last) = (start.data(), 0);
+        let put =
+            |disk: &mut Vec<u8>, w: &(u64, Vec<u8>)| disk[w.0 as usize..w.0 as usize + w.1.len()].copy_from_slice(&w.1);
+        for n in 0..log.len() {
+            if !log[n].1.is_empty() {
+                continue;
+            }
+            for skip in last..n {
+                let mut cut = disk.clone();
+                (last..n).filter(|i| *i != skip).for_each(|i| put(&mut cut, &log[i]));
+                if let Err(e) = Ram::new(cut).open(true) {
+                    panic!("failed at {fail}, cut before the barrier {n} without the write {skip}: {e}");
+                }
+            }
+            (last..n).for_each(|i| put(&mut disk, &log[i]));
+            last = n + 1;
+        }
+    }
+}
+
+#[test]
+fn a_record_that_points_outside_the_files_is_not_ours() {
+    use ntfs_layer::journal::{Change, Journal, ANY};
+    let start = empty();
+    let log = start.data().windows(4).position(|w| w == b"RSTR").unwrap() as u64;
+    for at in [0, SIZE, SIZE - 100, 8192 + 7, u64::MAX - 511] {
+        let mut r = Ram::new(start.data());
+        let mut journal = Journal::new(vec![(log, 3 << 20)], 512).unwrap();
+        journal
+            .write(
+                &mut r,
+                &[Change {
+                    at,
+                    new: vec![7; 512],
+                    before: ANY,
+                }],
+            )
+            .unwrap();
+        assert!(journal.last(&mut r, SIZE).unwrap().is_none(), "{at}");
+    }
+}
+
+/// The first records of the file table tell where everything is. The power goes off between the
+/// two halves of one of them.
+#[test]
+fn a_torn_record_of_the_table_itself_is_mended() {
+    let r = empty();
+    let start = r.data();
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let boot = mft_io::read_boot_params_io(&mut d).unwrap();
+    let table = boot.mft_lcn * boot.cluster_size;
+    r.0.lock().unwrap().log.clear();
+    let mut v = r.open(true).unwrap();
+    for i in 0..400 {
+        v.create(ROOT, &format!("{i}"), false).unwrap();
+        if i % 50 == 0 {
+            v.sync().unwrap();
+        }
+    }
+    v.close().unwrap();
+    let log = std::mem::take(&mut r.0.lock().unwrap().log);
+    let (mut disk, mut tried) = (start, 0);
+    for (at, bytes) in &log {
+        let (from, to) = (*at as usize, *at as usize + bytes.len());
+        for record in 0..4 {
+            let half = (table + record * boot.file_record_size) as usize + 512;
+            if from < half && half < to && disk[half..half + 512] != bytes[half - from..half - from + 512] {
+                let mut cut = disk.clone();
+                cut[from..half].copy_from_slice(&bytes[..half - from]);
+                if let Err(e) = Ram::new(cut).open(true) {
+                    panic!("record {record}: {e}");
+                }
+                tried += 1;
+            }
+        }
+        disk[from..to].copy_from_slice(bytes);
+    }
+    assert!(tried > 1, "{tried}");
 }

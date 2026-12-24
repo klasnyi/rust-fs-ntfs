@@ -215,6 +215,8 @@ impl<R: Raw> Disk<R> {
             Err(_) => {
                 self.changes = waiting.values().filter(|w| w.step != Step::Content).count();
                 self.waiting = waiting;
+                // Some of it may be there: a barrier comes before the journal is written again.
+                self.unordered = true;
             }
         }
         done

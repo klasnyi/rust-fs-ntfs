@@ -3,6 +3,7 @@
 use crate::disk::{Disk, Map, Raw};
 use crate::journal::Journal;
 use fs_ntfs::attr_io::{self, AttrType};
+use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::{Error, Kind};
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read, write};
@@ -94,20 +95,29 @@ impl<R: Raw> Volume<R> {
     /// Refused for writing, with nothing written: a volume not closed properly, by us or by
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
-        let block = read::read_volume_info(&mut disk)?.cluster_size;
-        if writable && (block as usize) < disk.sector() {
+        // Nothing else may be needed before the journal is read: the power may have torn it.
+        let boot = mft_io::read_boot_params_io(&mut disk)?;
+        if writable && (boot.cluster_size as usize) < disk.sector() {
             // Windows makes no such volumes; one sector would hold blocks of several files.
-            return Err(Error::refused(format!("blocks of {block} bytes on larger sectors")));
+            let why = format!("blocks of {} bytes on larger sectors", boot.cluster_size);
+            return Err(Error::refused(why));
         }
         // A log that cannot be read is no reason to keep files from being read.
         let mut journal = journal(&mut disk).unwrap_or(None);
-        let last = match journal.as_mut().map(|j| j.last(&mut disk.raw)) {
+        let size = disk.size();
+        let last = match journal.as_mut().map(|j| j.last(&mut disk.raw, size)) {
             Some(Err(_)) => {
                 journal = None;
                 None
             }
             last => last.transpose()?.flatten(),
         };
+        // Without the mark somebody else has closed the disk since then, unless the mark itself was
+        // being changed.
+        let (mark, sector) = (mft_io::mft_record_offset(&boot, 3), disk.sector() as u64);
+        let mark = mark / sector * sector..mark + boot.file_record_size;
+        let open = fsck::is_dirty_io(&mut disk).unwrap_or(true);
+        let last = last.filter(|all| open || all.iter().any(|c| mark.contains(&c.at)));
         if let Some(changes) = last {
             // Read only, they stay in memory and the disk is left as it is.
             disk.take_up(changes);
@@ -122,6 +132,7 @@ impl<R: Raw> Volume<R> {
             }
         }
         disk.journal = journal;
+        read::read_volume_info(&mut disk)?;
         if writable {
             fsck::prepare_rw_mount_io(&mut disk)?;
         }
@@ -189,8 +200,11 @@ impl<R: Raw> Volume<R> {
             self.sync()?;
         }
         if !self.marked {
-            // What an earlier program left there must not be taken for ours.
-            self.forget_journal()?;
+            // What an earlier program left there must not be taken for ours. With the mark already
+            // on the disk the journal is ours: the disk has failed right after that.
+            if !fsck::is_dirty_io(&mut self.disk)? {
+                self.forget_journal()?;
+            }
             self.disk.map = map(&mut self.disk)?;
             fsck::set_dirty_io(&mut self.disk)?;
             self.sync()?;
@@ -354,26 +368,6 @@ impl<R: Raw> Volume<R> {
         Ok(())
     }
 
-    /// `change` for a name. The content of a small file lies in its record and may leave no room
-    /// there for a longer name: then it moves out.
-    fn change_name(&mut self, path: &str, op: impl Fn(&mut Disk<R>) -> Result<()>) -> Result<()> {
-        match self.change(&op) {
-            Err(e) if e.to_string().contains("exceeds record capacity") => {
-                let record = self.find_path(path)? & 0xffff_ffff_ffff;
-                let (_, bytes) = mft_io::read_mft_record_io(&mut self.disk, record)?;
-                if attr_io::find_attribute(&bytes, AttrType::Data, None).is_none_or(|a| !a.is_resident) {
-                    return Err(e);
-                }
-                let content = read::read_attribute_value(&mut self.disk, record, AttrType::Data, None)?;
-                self.change(|d| {
-                    write::promote_resident_data_to_nonresident_io(d, path, &content)?;
-                    op(d)
-                })
-            }
-            done => done,
-        }
-    }
-
     /// Rename or move. With `replace`, a file or an empty folder in the way is replaced.
     pub fn rename(&mut self, folder: Id, name: &str, to: Id, new: &str, replace: bool) -> Result<()> {
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
@@ -404,7 +398,7 @@ impl<R: Raw> Volume<R> {
         // As long as the name itself: the engine can always change one for the other. The file in
         // the way goes only when the new one is in place, so what it frees is not needed at once.
         let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
-        self.change_name(&from, |d| {
+        self.change(|d| {
             write::drop_short_name_io(d, &from)?;
             if !replaces {
                 return go(d, &from, new);
@@ -423,8 +417,6 @@ impl<R: Raw> Volume<R> {
 
     pub fn link(&mut self, folder: Id, name: &str, to: Id, new: &str) -> Result<()> {
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
-        self.change_name(&from, |d| {
-            write::link_io(d, &from, &dest[..dest.len() - new.len()], new)
-        })
+        self.change(|d| write::link_io(d, &from, &dest[..dest.len() - new.len()], new))
     }
 }

@@ -400,6 +400,7 @@ def cut(stand, name, every):
     bad = [x for x in r.stdout.splitlines() if x.strip()[:1].isdigit() and 'BROKEN' in x and any(s in x for s in signs)]
     zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name != 'cut512' else [])
     bad += [x for x in r.stdout.splitlines() if x.startswith('states') and not all(z in x for z in zero)]
+    bad += [x for x in r.stdout.splitlines() if x.startswith('after our journal') and 'not writable 0 of' not in x]
     known = set(w.model.values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
     lost = unrepaired = unmarked = garbage = helpless = trampled = 0
     for i, s in enumerate(sorted(os.listdir(saved))):
