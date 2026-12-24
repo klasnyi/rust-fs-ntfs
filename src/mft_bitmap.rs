@@ -303,6 +303,15 @@ pub fn find_or_grow_free_record_io<T: BlockIo + ?Sized>(
     if let Some(record) = find_free_record_from_io(io, &current, hint, FIRST_USER_RECORD)? {
         return Ok((current, record));
     }
+    // Record zero holds only a part of the run lists when `$MFT` has an
+    // `$ATTRIBUTE_LIST`: growing from what it shows would lay new records over
+    // the ones the other parts hold.
+    let (_, record0) = read_mft_record_io(io, MFT_RECORD_NUMBER)?;
+    if attr_io::find_attribute(&record0, AttrType::AttributeList, None).is_some() {
+        return Err(Error::refused(
+            "growing a $MFT that has an $ATTRIBUTE_LIST is not supported",
+        ));
+    }
     if storage_records(&current) < current.records + MIN_RECORDS_PER_GROWTH {
         extend_storage_io(io, &current)?;
         let current = locate_io(io)?;
@@ -443,7 +452,14 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         .max(MIN_RECORDS_PER_GROWTH);
     let mut clusters = clusters_for(wanted)?;
     let extents: Vec<(u64, u64)> = loop {
-        if let Some(lcn) = crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, hint)? {
+        // More than the least only out of a run four times as long, so that the
+        // file that is being copied does not find the last room taken.
+        let run = if clusters > least {
+            clusters * 4
+        } else {
+            clusters
+        };
+        if let Some(lcn) = crate::bitmap::find_free_run_io(io, &volume_bitmap, run, hint)? {
             break vec![(lcn, clusters)];
         }
         if clusters > least {

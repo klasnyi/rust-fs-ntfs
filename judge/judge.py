@@ -5,7 +5,7 @@ are not us look at the result: chkdsk, and every file's SHA-256 read by Windows'
 
 Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go]
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
-something. 2: damage. The last line says which.
+something. 2: damage. 3: the judge itself failed. The last line says which.
 """
 import hashlib, os, random, re, shutil, struct, subprocess as sp, sys
 
@@ -72,7 +72,7 @@ def files(sub, sizes, name):
     return d
 
 
-def new_disk(cluster, mb, count=60, largest=200_000):
+def new_disk(cluster, mb, count=60, largest=200_000, short=False):
     """Windows formats the disk and writes the first files."""
     shutil.rmtree(W, ignore_errors=True)
     os.makedirs(SRC)
@@ -80,6 +80,7 @@ def new_disk(cluster, mb, count=60, largest=200_000):
              'convert mbr', 'create partition primary', f'format fs=ntfs unit={cluster} label=JUDGE quick', 'assign')
     detach()
     v = attach('ReadWrite')
+    if short: assert run('fsutil', '8dot3name', 'set', v, '0').returncode == 0, 'short names'
     shutil.copytree(files('win', [R.randrange(largest) for _ in range(count)], 'Из Windows {:03}.bin'), v + '\\Windows')
     detach()
     with open(IMG, 'rb') as f:
@@ -139,6 +140,18 @@ def s_ops(w):
     names = sorted(k for k in w.model if k.startswith('Windows/'))
     for k in names[:20]: w.mv(k, k.replace('Из Windows', 'Новое имя'))
     for k in names[20:40]: w.rm(k)
+    # Over another file: in the same folder, by a name of another length, and in another folder.
+    for a, b in ((41, 'Windows/Из Windows 042.bin'), (43, 'Windows/Из Windows 044.bin')):
+        k = f'Windows/Из Windows {a:03}.bin'
+        w.gone.add(w.model.pop(b))
+        w.mv(k, b)
+    w('mkdir', '/Другая')
+    w.mv('Windows/Из Windows 045.bin', 'Другая/замена с длинным именем.bin')
+    w.gone.add(w.model.pop('Другая/замена с длинным именем.bin'))
+    w.mv('Windows/Из Windows 046.bin', 'Другая/замена с длинным именем.bin')
+    w.mv('Windows/Из Windows 047.bin', 'Windows/x')
+    w.gone.add(w.model.pop('Windows/x'))
+    w.mv('Windows/Из Windows 048.bin', 'Windows/x')
     w('mkdir', '/Новая')
     w('mkdir', '/Новая/внутри')
     w.mv(names[40], 'Новая/внутри/перенесён.bin')
@@ -151,6 +164,11 @@ def s_ops(w):
     w('patch', '/правка.bin', '6000000', os.path.join(d, '1')); big += bytes(1_000_000) + bit
     w('cut', '/правка.bin', '3000001')
     w.model['правка.bin'] = hashlib.sha256(big[:3_000_001]).hexdigest()
+
+
+def s_short(w):
+    """Windows gave every file a second, short name (8.3), as it does on many disks."""
+    s_ops(w)
 
 
 def s_folder(w):
@@ -213,6 +231,8 @@ def cut(stand, name, every):
     r = run(stand, 'states', start, str(off), log, os.path.join(W, 'script.txt'), '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
     print(r.stdout[:3000], r.stderr)
     assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
+    # The stand looks at every state, Windows at forty of them.
+    bad = [x for x in r.stdout.splitlines() if 'two owners' in x or 'run list' in x or 'broken and not marked' in x and 'broken and not marked 0' not in x]
     known = set(w.model.values()) | set(tree(more).values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
     lost = unrepaired = unmarked = garbage = 0
     for s in sorted(os.listdir(saved)):
@@ -237,7 +257,8 @@ def cut(stand, name, every):
         print(f'{s}: {'marked' if marked else 'NOT marked'}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
         if gone or strange or bare: print('   ', (said.stdout + said.stderr).strip(), '\n    ' + '\n    '.join(text.splitlines()[:8]))
     print(f'VERDICT: old files gone in {lost} states, files with garbage in {garbage}, not repaired {unrepaired}, damaged and not marked {unmarked}')
-    return 2 if lost or garbage or unrepaired or unmarked else 0
+    if bad: print('VERDICT: DAMAGE seen by the stand', bad)
+    return 2 if bad or lost or garbage or unrepaired or unmarked else 0
 
 
 MB = {'photos': 520, 'large': 3000, 'many': 300, 'folder': 200}
@@ -247,7 +268,7 @@ def main(stand, name, cluster='4096'):
     stand = os.path.abspath(stand)
     if name.startswith('cut'):
         return cut(stand, name, cluster)
-    off = new_disk(cluster, MB.get(name, 400))
+    off = new_disk(cluster, MB.get(name, 400), short=name == 'short')
     w = Work(off)
     globals()['s_' + name](w)
     refused, m = w.run(stand), w.model
@@ -277,12 +298,17 @@ def main(stand, name, cluster='4096'):
         sees = c1.returncode and c2.returncode
         print('VERDICT:', 'the judge sees damage' if sees else 'THE JUDGE IS BLIND')
         return 0 if sees else 2
-    lost = len(w.old - w.gone - set(got.values()))
-    if lost: print(f'  {lost} files that Windows wrote are gone')
+    # A file that was not refused itself has to be somewhere, whatever else was refused.
+    lost = len((w.old - w.gone | {h for h in m.values() if h}) - set(got.values()))
+    if lost: print(f'  {lost} files are gone')
     damaged = c1.returncode or c2.returncode or wrong or strange or lost or (missing and not refused)
     print('VERDICT:', 'DAMAGE' if damaged else f'{refused} refused, nothing damaged' if refused else 'clean')
     return 2 if damaged else 1 if refused else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main(*sys.argv[1:]))
+    try:
+        sys.exit(main(*sys.argv[1:]))
+    except AssertionError as x:
+        print('VERDICT: the judge itself failed:', x)
+        sys.exit(3)

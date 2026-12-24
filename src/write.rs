@@ -3149,7 +3149,7 @@ impl IndexBlockAllocator {
                 // A quarter more blocks than there are: a folder that took one
                 // block at a time had a run for every block, and its record no
                 // room for the run list after a few thousand names.
-                let mut need = least.max((mapped_blocks / 4).min(256) * self.clusters);
+                let need = least.max((mapped_blocks / 4).min(256) * self.clusters);
                 let after = |r: &DataRun| r.lcn.map(|lcn| lcn + r.length);
                 let hint = self
                     .taken
@@ -3157,44 +3157,44 @@ impl IndexBlockAllocator {
                     .map(|&(lcn, n)| lcn + n)
                     .or_else(|| self.ia.runs.last().and_then(after))
                     .unwrap_or(self.ia.params.mft_lcn);
-                if need > least
-                    && crate::bitmap::find_free_run_io(io, &self.volume_bitmap, need, hint)?
-                        .is_none()
-                {
-                    need = least;
-                }
                 // A dry run takes nothing from the volume's bitmap, so what it found for
                 // the blocks before this one is still free to the search: skip it, or the
                 // one free run is counted for every block and a split that cannot be
                 // made passes its preflight.
-                let no_run = || {
-                    Error::no_space(format!(
-                        "index capacity: no {need}-cluster run for a new INDX block"
-                    ))
-                };
-                let mut search_from = hint;
-                let mut lcn = None;
-                for _ in 0..=self.taken.len() {
-                    let found = crate::bitmap::find_free_run_io(
-                        io,
-                        &self.volume_bitmap,
-                        need,
-                        search_from,
-                    )?
-                    .ok_or_else(no_run)?;
-                    match self
-                        .taken
-                        .iter()
-                        .find(|&&(at, n)| found < at + n && at < found + need)
-                    {
-                        None => {
-                            lcn = Some(found);
+                let mut run = None;
+                for want in [need, least] {
+                    let mut search_from = hint;
+                    for _ in 0..=self.taken.len() {
+                        let Some(found) = crate::bitmap::find_free_run_io(
+                            io,
+                            &self.volume_bitmap,
+                            want,
+                            search_from,
+                        )?
+                        else {
                             break;
+                        };
+                        match self
+                            .taken
+                            .iter()
+                            .find(|&&(at, n)| found < at + n && at < found + want)
+                        {
+                            None => {
+                                run = Some((found, want));
+                                break;
+                            }
+                            Some(&(at, n)) => search_from = at + n,
                         }
-                        Some(&(at, n)) => search_from = at + n,
+                    }
+                    if run.is_some() {
+                        break;
                     }
                 }
-                let lcn = lcn.ok_or_else(no_run)?;
+                let (lcn, need) = run.ok_or_else(|| {
+                    Error::no_space(format!(
+                        "index capacity: no {least}-cluster run for a new INDX block"
+                    ))
+                })?;
                 if !self.dry_run {
                     crate::bitmap::allocate_io(io, &self.volume_bitmap, lcn, need)?;
                 }

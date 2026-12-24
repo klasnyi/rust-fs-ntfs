@@ -36,6 +36,7 @@ fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
         .collect();
     Ok(Map {
         record_size: clusters.params.file_record_size as usize,
+        index_block: clusters.params.index_block_size as usize,
         bitmaps,
     })
 }
@@ -45,6 +46,9 @@ fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
         return Ok(ROOT);
     }
     let (_, bytes) = mft_io::read_mft_record_io(disk, record)?;
+    if mft_io::record_flags(&bytes) & mft_io::MFT_FLAG_IN_USE == 0 {
+        return Err(Error::not_found("the file is gone"));
+    }
     Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
 }
 
@@ -88,9 +92,9 @@ impl<R: Raw> Volume<R> {
     pub fn close(&mut self) -> Result<()> {
         self.sync()?;
         if self.marked && !self.broken {
-            fsck::clear_dirty_io(&mut self.disk)?;
             // Whatever comes next, a new change has to mark the volume again.
             self.marked = false;
+            fsck::clear_dirty_io(&mut self.disk)?;
             self.sync()?;
         }
         Ok(())
@@ -259,23 +263,32 @@ impl<R: Raw> Volume<R> {
             Err(e) if e.kind() != Kind::NotFound => return Err(e),
             _ => None,
         };
-        let removes_first = folder != to && gone.is_some() && replace;
-        if let (true, Some(there)) = (removes_first, gone) {
+        let replaces = gone.is_some() && replace;
+        if let (true, Some(there)) = (replaces, gone) {
             match (self.stat(id)?.is_dir, self.stat(there)?.is_dir) {
                 (true, false) => return Err(Error::not_directory(format!("'{new}' is not a folder"))),
                 (false, true) => return Err(Error::is_directory(format!("'{new}' is a folder"))),
                 _ => {}
             }
         }
-        // Undone whole when the move is refused after the removal.
-        self.change(|d| {
+        let parent = &dest[..dest.len() - new.len()];
+        let go = |d: &mut Disk<R>, from: &str, new: &str| {
             if folder == to {
-                return write::rename_replace_io(d, &from, new, replace);
+                write::rename_io(d, from, new)
+            } else {
+                write::move_to_io(d, from, parent, new)
             }
-            if removes_first {
-                write::remove_io(d, &dest)?;
+        };
+        // As long as the name itself: the engine can always change one for the other. The file in
+        // the way goes only when the new one is in place, so what it frees is not needed at once.
+        let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
+        self.change(|d| {
+            if !replaces {
+                return go(d, &from, new);
             }
-            write::move_to_io(d, &from, &dest[..dest.len() - new.len()], new)
+            go(d, &from, &aside)?;
+            write::remove_io(d, &dest)?;
+            write::rename_io(d, &format!("{parent}{aside}"), new)
         })?;
         gone.into_iter().for_each(|there| self.forget(there));
         self.items.insert(id, (to, new.to_string()));

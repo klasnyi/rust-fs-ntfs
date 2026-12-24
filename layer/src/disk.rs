@@ -5,7 +5,7 @@
 //!
 //!  1. content, and clusters and records being taken into use (nothing given back yet);
 //!  2. new records and folder blocks, whose content is on the disk by now;
-//!  3. records of files that were there;
+//!  3. records of files that were there, those that continue another one first;
 //!  4. blocks of folders, then records of folders, which make names lead to those records;
 //!  5. what is no longer used is given back.
 //!
@@ -40,6 +40,7 @@ const WRITE_LIMIT: usize = 1 << 20;
 #[derive(Default)]
 pub struct Map {
     pub record_size: usize,
+    pub index_block: usize,
     /// Byte ranges on the disk.
     pub bitmaps: Vec<(u64, u64)>,
 }
@@ -53,16 +54,20 @@ enum Step {
     Content,
     /// A record or a folder block not used before.
     New,
+    /// A record that continues another one; that one leads to it.
+    Extension,
     File,
+
     Block,
     Folder,
     /// "In use" bits: the added ones first, the removed ones last.
     Bits,
 }
 
-const ORDER: [Step; 6] = [
+const ORDER: [Step; 7] = [
     Step::Content,
     Step::New,
+    Step::Extension,
     Step::File,
     Step::Block,
     Step::Folder,
@@ -242,7 +247,9 @@ impl<R: Raw> Disk<R> {
 
     /// The step for a whole record or folder block; `Content` for anything else.
     fn step_of(&mut self, offset: u64, buf: &[u8]) -> Result<Step, String> {
-        if buf.starts_with(b"INDX") {
+        // The second test keeps out content that only looks like a folder block.
+        let words = buf.len() / 512 + 1;
+        if buf.starts_with(b"INDX") && buf.len() == self.map.index_block && usize::from(buf[6]) == words {
             let new = !self.on_disk(offset, 4)?.starts_with(b"INDX");
             return Ok(if new { Step::New } else { Step::Block });
         }
@@ -255,6 +262,8 @@ impl<R: Raw> Disk<R> {
         let now = self.on_disk(offset, 0x17)?;
         Ok(if !now.starts_with(b"FILE") || now[0x16] & 1 == 0 {
             Step::New
+        } else if buf[0x20..0x26] != [0; 6] {
+            Step::Extension
         } else if buf[0x16] & 2 != 0 {
             Step::Folder
         } else {
@@ -449,6 +458,7 @@ mod tests {
         let mut d = Disk::new(Ram(vec![0; mb << 20], vec![]), (mb as u64) << 20, 4096).unwrap();
         d.map = Map {
             record_size,
+            index_block: 4096,
             bitmaps: vec![(10 * 4096, 11 * 4096)],
         };
         d
@@ -457,6 +467,12 @@ mod tests {
         disk_of(1, 4096)
     }
 
+    fn index() -> Vec<u8> {
+        let mut r = vec![0; 4096];
+        r[..4].copy_from_slice(b"INDX");
+        r[6] = 9;
+        r
+    }
     fn record(size: usize, used: bool, folder: bool) -> Vec<u8> {
         let mut r = vec![0; size];
         r[..4].copy_from_slice(b"FILE");
@@ -489,7 +505,7 @@ mod tests {
         for at in [20, 22, 24, 28] {
             d.write_all_at(at * 4096, &record(4096, true, at == 28)).unwrap();
         }
-        d.write_all_at(30 * 4096, b"INDX").unwrap();
+        d.write_all_at(30 * 4096, &index()).unwrap();
         d.write_all_at(10 * 4096, &[0b0011]).unwrap();
         d.commit().unwrap();
         assert_eq!(
@@ -501,14 +517,18 @@ mod tests {
 
         d.write_all_at(28 * 4096, &record(4096, true, true)).unwrap();
         d.write_all_at(24 * 4096, &record(4096, false, false)).unwrap();
-        d.write_all_at(30 * 4096, b"INDX").unwrap();
+        d.write_all_at(30 * 4096, &index()).unwrap();
         d.write_all_at(20 * 4096, &record(4096, true, false)).unwrap();
         d.write_all_at(10 * 4096, &[0b0110]).unwrap();
+        let mut more = record(4096, true, false);
+        more[0x20] = 7;
+        d.write_all_at(22 * 4096, &more).unwrap();
         d.write_all_at(40 * 4096, &[5; 100]).unwrap();
+        d.write_all_at(41 * 4096, b"INDX is how this text begins").unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "40+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "10+1", "24+1", "|"]
+            ["10+1", "40+2", "|", "22+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "10+1", "24+1", "|"]
         );
         assert_eq!(d.raw.0[10 * 4096], 0b0110);
     }
@@ -521,7 +541,7 @@ mod tests {
         d.raw.1.clear();
         d.write_all_at(20 * 4096 + 1024, &record(1024, true, false)).unwrap();
         d.write_all_at(20 * 4096, &record(1024, false, false)).unwrap();
-        d.write_all_at(30 * 4096, b"INDX").unwrap();
+        d.write_all_at(30 * 4096, &index()).unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
