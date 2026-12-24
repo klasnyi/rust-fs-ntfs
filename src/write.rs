@@ -8477,6 +8477,44 @@ fn rmdir_unstamped_io<T: BlockIo + ?Sized>(io: &mut T, dir_path: &str) -> Result
     remove_dir_record_io(io, parent_rec, dir_rec, &basename, dir_path)
 }
 
+/// Take away the separate 8.3 alias of the file or directory at `path`, from
+/// its directory's index and from its record, leaving the long name as Windows
+/// writes one when short names are off. `Ok(false)` when it has none.
+///
+/// Renaming, moving and removing work on one name. Called first, this keeps
+/// them from leaving behind an alias of a name that is no longer there, which
+/// chkdsk reports for the index and the record alike. The link count stays:
+/// an alias shares its link with the name it shortens (#583).
+pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result<bool, Error> {
+    let (parent_rec, rec, basename) = resolve_parent_and_child_io(io, path, "rename")?;
+    refuse_metafile_io(io, rec, &format!("drop the short name of {path}"))?;
+    let (_, record) = read_mft_record_io(io, rec)?;
+    let Some(short) = file_names_io(io, rec, &record)?.into_iter().find(|n| {
+        n.namespace == DOS_NAMESPACE
+            && n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec
+            && n.name != basename
+    }) else {
+        return Ok(false);
+    };
+    if find_file_name_attr(&record, short.parent_reference, &short.name).is_none() {
+        return Err(Error::refused(format!(
+            "'{path}' keeps its short name in an extension record, which is not supported"
+        )));
+    }
+    remove_parent_index_entry_io(io, parent_rec, rec, &short.name)?;
+    update_mft_record_io(io, rec, |record| {
+        let loc = find_file_name_attr(record, short.parent_reference, &short.name)
+            .ok_or_else(|| Error::io("the short name is gone"))?;
+        let used = u32::from_le_bytes(record[0x18..0x1C].try_into().expect("4 bytes")) as usize;
+        record.copy_within(loc.attr_offset + loc.attr_length..used, loc.attr_offset);
+        record[used - loc.attr_length..used].fill(0);
+        let left = (used - loc.attr_length) as u32;
+        record[0x18..0x1C].copy_from_slice(&left.to_le_bytes());
+        Ok(())
+    })?;
+    Ok(true)
+}
+
 /// Detach `basename` (which must reference `child_rec`) from
 /// `parent_rec`'s directory index, dispatching between the resident
 /// `$INDEX_ROOT` and any `$INDEX_ALLOCATION` overflow. Shared by the

@@ -52,6 +52,12 @@ fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
     Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
 }
 
+/// Some disks give every file a second, short name (8.3); it goes with the name it shortens.
+fn remove<R: Raw>(d: &mut Disk<R>, path: &str) -> Result<()> {
+    write::drop_short_name_io(d, path)?;
+    write::remove_io(d, path)
+}
+
 pub struct Volume<R: Raw> {
     pub disk: Disk<R>,
     writable: bool,
@@ -249,7 +255,7 @@ impl<R: Raw> Volume<R> {
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
         let path = self.path(folder, name)?;
         let id = self.find_path(&path)?;
-        self.change(|d| write::remove_io(d, &path))?;
+        self.change(|d| remove(d, &path))?;
         self.forget(id);
         Ok(())
     }
@@ -283,11 +289,12 @@ impl<R: Raw> Volume<R> {
         // the way goes only when the new one is in place, so what it frees is not needed at once.
         let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
         self.change(|d| {
+            write::drop_short_name_io(d, &from)?;
             if !replaces {
                 return go(d, &from, new);
             }
             go(d, &from, &aside)?;
-            write::remove_io(d, &dest)?;
+            remove(d, &dest)?;
             write::rename_io(d, &format!("{parent}{aside}"), new)
         })?;
         gone.into_iter().for_each(|there| self.forget(there));

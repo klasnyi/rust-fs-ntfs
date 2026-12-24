@@ -118,7 +118,9 @@ class Work:
         assert r.returncode in (0, 1), r.stderr
         refused = r.stderr.splitlines()
         # A copy that was refused in the middle leaves a part of the file; Finder removes it.
-        for k in [k for k in self.model if any(x.startswith(f'refused: /{k}: ') for x in refused)]: self.model[k] = None
+        # A folder that was refused takes everything in it along.
+        no = [x[len('refused: /'):].split(': ')[0] for x in refused if x.startswith('refused: /')]
+        for k in [k for k in self.model if any(k == n or k.startswith(n + '/') for n in no)]: self.model[k] = None
         print('the engine:', r.stdout.strip())
         for x in refused[:4]: print('  ' + x[:300])
         return len(refused)
