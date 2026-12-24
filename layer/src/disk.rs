@@ -263,7 +263,12 @@ impl<R: Raw> Disk<R> {
         };
         let old = self.waiting.get(&at);
         if step == Step::Bits {
-            let was = old.map_or_else(|| data.clone(), |w| w.was.clone());
+            let was = match old {
+                Some(w) if w.step == Step::Bits => w.was.clone(),
+                // The place has just become a bitmap: the disk holds no bits there yet.
+                Some(_) => vec![0; self.sector],
+                None => data.clone(),
+            };
             if part
                 .iter()
                 .enumerate()
@@ -532,6 +537,21 @@ mod tests {
         d.write_all_at(10 * 4096, &[0b1_1111]).unwrap();
         d.commit().unwrap();
         assert_eq!(d.raw.0[10 * 4096], 0b1_1111);
+    }
+
+    #[test]
+    fn a_new_place_for_bits() {
+        let mut d = disk();
+        d.raw.0[12 * 4096] = 0xff;
+        d.write_all_at(12 * 4096, &[0; 4096]).unwrap();
+        d.map.bitmaps.push((12 * 4096, 13 * 4096));
+        d.write_all_at(12 * 4096, &[1]).unwrap();
+        d.commit().unwrap();
+        assert_eq!(
+            (d.raw.0[12 * 4096], d.raw.1.join(" ")),
+            (1, "12+1 |".into()),
+            "what was there before is not bits"
+        );
     }
 
     #[test]

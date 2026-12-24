@@ -303,11 +303,99 @@ pub fn find_or_grow_free_record_io<T: BlockIo + ?Sized>(
     if let Some(record) = find_free_record_from_io(io, &current, hint, FIRST_USER_RECORD)? {
         return Ok((current, record));
     }
-    grow_io(io, &current)?;
+    if storage_records(&current) < current.records + MIN_RECORDS_PER_GROWTH {
+        extend_storage_io(io, &current)?;
+        let current = locate_io(io)?;
+        grow_io(io, &current)?;
+    } else {
+        grow_io(io, &current)?;
+    }
     let grown = locate_io(io)?;
     let record = find_free_record_from_io(io, &grown, current.record_limit(), FIRST_USER_RECORD)?
         .ok_or(Error::io("$MFT growth exposed no free records"))?;
     Ok((grown, record))
+}
+
+/// How many records the clusters of `$MFT:$Bitmap` can describe.
+fn storage_records(bm: &MftBitmap) -> u64 {
+    match &bm.layout {
+        MftBitmapLayout::Resident { total_bits, .. } => *total_bits,
+        MftBitmapLayout::NonResident { runs, .. } => {
+            runs.iter().map(|r| r.length).sum::<u64>() * bm.params.cluster_size * 8
+        }
+    }
+}
+
+/// Give `$MFT:$Bitmap` more clusters, zeroed, leaving its length as it is:
+/// Windows too keeps the allocation ahead of the length. One 4096-byte
+/// cluster describes 32,768 records, so without this a volume took no more.
+fn extend_storage_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error> {
+    let MftBitmapLayout::NonResident { runs, .. } = &old.layout else {
+        return Err(Error::io(
+            "growing a resident $MFT:$Bitmap is not supported",
+        ));
+    };
+    let params = old.params;
+    let has: u64 = runs.iter().map(|r| r.length).sum();
+    let hint = runs
+        .last()
+        .and_then(|r| r.lcn.map(|lcn| lcn + r.length))
+        .unwrap_or(params.mft_lcn);
+    let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
+    // As much again when one run holds it, so that the pieces stay few.
+    let mut n = has.clamp(1, 64);
+    let lcn = loop {
+        match crate::bitmap::find_free_run_io(io, &volume_bitmap, n, hint)? {
+            Some(lcn) => break lcn,
+            None if n > 1 => n /= 2,
+            None => return Err(Error::no_space("no free cluster for $MFT:$Bitmap")),
+        }
+    };
+    crate::bitmap::allocate_io(io, &volume_bitmap, lcn, n)?;
+    let result = (|| {
+        let span = n * params.cluster_size;
+        let at = crate::mft_io::cluster_span(&params, lcn, 0, 0, span, io.size())?;
+        io.write_all_at(at, &vec![0u8; span as usize])?;
+        io.sync()?;
+        let mut runs = runs.clone();
+        match runs
+            .last_mut()
+            .filter(|r| r.lcn.is_some_and(|l| l + r.length == lcn))
+        {
+            Some(last) => last.length += n,
+            None => runs.push(DataRun {
+                starting_vcn: has,
+                length: n,
+                lcn: Some(lcn),
+            }),
+        }
+        let mapping = data_runs::encode_runs(&runs)?;
+        crate::mft_io::update_mft_record_io(io, MFT_RECORD_NUMBER, |record| {
+            let bitmap = attr_io::find_attribute(record, AttrType::Bitmap, None)
+                .ok_or(Error::io("$MFT has no unnamed $Bitmap"))?;
+            let u64_at = |off: usize| {
+                let at = bitmap.attr_offset + off;
+                u64::from_le_bytes(record[at..at + 8].try_into().expect("eight bytes"))
+            };
+            let grown = crate::record_build::build_nonresident_attribute(
+                AttrType::Bitmap as u32,
+                None,
+                bitmap.attribute_id,
+                u64_at(0x30),
+                (has + n) * params.cluster_size,
+                u64_at(0x38),
+                (has + n - 1) as i64,
+                &mapping,
+            )?;
+            crate::attr_resize::replace_attribute(record, bitmap.attr_offset, &grown)
+        })
+    })();
+    if let Err(error) = result {
+        // Record zero is written last and only when it holds the longer list.
+        crate::bitmap::free_io(io, &volume_bitmap, lcn, n)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Append storage to `$MFT` -- a quarter of what it has, from 64 records to
@@ -350,10 +438,9 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
     let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
     // The bitmap's own clusters bound the growth: past them it is refused.
     let mut wanted = (old.records / 4).clamp(MIN_RECORDS_PER_GROWTH, MAX_RECORDS_PER_GROWTH);
-    if let MftBitmapLayout::NonResident { runs, .. } = &old.layout {
-        let described = runs.iter().map(|r| r.length).sum::<u64>() * params.cluster_size * 8;
-        wanted = wanted.min(described.saturating_sub(old.records)).max(MIN_RECORDS_PER_GROWTH);
-    }
+    wanted = wanted
+        .min(storage_records(old).saturating_sub(old.records))
+        .max(MIN_RECORDS_PER_GROWTH);
     let mut clusters = clusters_for(wanted)?;
     let extents: Vec<(u64, u64)> = loop {
         if let Some(lcn) = crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, hint)? {
@@ -366,8 +453,9 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         // No one run holds even the least: as many runs as the free space
         // takes, as Windows grows `$MFT` on a fragmented volume. Refusing
         // there left a volume with free clusters unable to hold one more file.
-        break crate::bitmap::find_free_runs_io(io, &volume_bitmap, clusters, hint)?
-            .ok_or_else(|| Error::no_space(format!("no {clusters} free clusters for $MFT growth")))?;
+        break crate::bitmap::find_free_runs_io(io, &volume_bitmap, clusters, hint)?.ok_or_else(
+            || Error::no_space(format!("no {clusters} free clusters for $MFT growth")),
+        )?;
     };
     let new_records = end_vcn
         .checked_add(clusters)
