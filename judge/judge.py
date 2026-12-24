@@ -94,6 +94,7 @@ def new_disk(cluster, mb, count=60, largest=200_000, short=False, stand=None):
 
 class Work:
     """What to do with the disk, done in one go through the layer, as Finder will."""
+    no = 0  # so many operations have to be refused
 
     def __init__(self, off):
         self.off, self.lines, self.model = off, [], want(os.path.join(SRC, 'win'), 'Windows')
@@ -126,8 +127,8 @@ class Work:
         no = [x[len('refused: /'):].split(': ')[0] for x in refused if x.startswith('refused: /')]
         for k in [k for k in self.model if any(k == n or k.startswith(n + '/') for n in no)]: self.model[k] = None
         print('the engine:', r.stdout.strip())
-        for x in refused[:4]: print('  ' + x[:300])
-        return len(refused)
+        for x in refused[:4 + 2 * self.no]: print('  ' + x[:300])
+        return len(refused) - self.no
 
 
 # Every scenario says what to do; the work itself keeps the files that must be there afterwards.
@@ -237,11 +238,69 @@ def extras_in_windows(w, v):
     for (k, a), value in w.attrs.items():
         with open(f'{v}\\{k.replace("/", chr(92))}:{a.replace(":", chr(0xf022))}', 'rb') as f:
             if f.read() != value: wrong.append((k, a))
-    seen = {f'Windows/{e.name}': e.stat(follow_symlinks=False).st_file_attributes & 3 for e in os.scandir(v + '\\Windows')}
+    seen = {f'{d}/{e.name}': e.stat(follow_symlinks=False).st_file_attributes & 3 for d in {k.split('/')[0] for k in w.marks} for e in os.scandir(f'{v}\\{d}')}
     wrong += [(k, n, seen[k]) for k, n in w.marks.items() if seen[k] != n]
     wrong += [(k, os.readlink(f'{v}\\{k}')) for k, to in w.links.items() if os.readlink(f'{v}\\{k}') != to.replace('/', '\\')]
     ctypes.windll.kernel32.GetVolumeInformationW(v + '\\', name, 261, None, None, None, None, 0)
     return wrong + ([('label', name.value)] if name.value != w.label else [])
+
+
+def s_packed(w):
+    """Files only Windows makes: compressed, with holes, encrypted, and compressed the way it compresses its own programs.
+    Changing their content in place is refused and leaves them whole; everything else works."""
+    text = 'Windows сжимает этот текст. '.encode() * 2500
+    def body(n):
+        parts = [R.choice([bytes(65536), text[:65536], R.randbytes(65536), text[:30_000] + R.randbytes(35_536)]) for _ in range(n // 65536 + 1)]
+        return b''.join(parts)[:n]
+    kinds = {'Сжатые': 0x800, 'С дырами': 0x200, 'Шифр': 0x4000, 'Как программы': 0}
+    v = attach('ReadWrite')
+    for kind, flag in kinds.items():
+        d = f'{v}\\{kind}'; os.mkdir(d)
+        for how in {'Сжатые': [('compact', '/c', d)], 'Шифр': [('cipher', '/e', d)]}.get(kind, []):
+            r = run(*how); assert not r.returncode, r.stdout + r.stderr
+        for i in range(16):
+            b, p = body([200_000, 1_300_000, 70_001, 4_000_000][i % 4]), f'{d}\\{i:02}.bin'
+            if i > 13: b = b[:300 if i == 14 else 0]  # so little lies in the record of the file itself
+            with open(p, 'wb') as f:
+                if kind == 'С дырами':
+                    f.flush(); r = run('fsutil', 'sparse', 'setflag', p); assert not r.returncode, r.stdout
+                    b = bytearray(b)
+                    for at in range(0, len(b), 131_072): f.seek(at); f.write(b[at:at + 65536]); b[at + 65536:at + 131_072] = bytes(len(b[at + 65536:at + 131_072]))
+                    f.truncate(len(b))
+                else: f.write(b)
+            if kind == 'Как программы': r = run('compact', '/c', '/exe:lzx', p); assert not r.returncode, r.stdout + r.stderr
+            assert os.stat(p).st_file_attributes & flag == flag, f'{kind} {i}: not as asked'
+            w.model[f'{kind}/{i:02}.bin'] = hashlib.sha256(b).hexdigest()
+        print(kind, '- on the disk', sum(on_disk(f'{d}\\{i:02}.bin') for i in range(14)), 'of', sum(os.path.getsize(f'{d}\\{i:02}.bin') for i in range(14)))
+        shutil.copytree(d, os.path.join(SRC, kind))
+    detach()
+    w.old = set(w.model.values())
+    bit = os.path.join(files('bit', [90_000], '{}'), '0')
+    new = files('new', [0, 300, 700_000], 'новый {}.bin')
+    w('mkdir', '/Другая'); w.attrs, w.marks, w.links, w.label = {}, {}, {}, 'JUDGE'; tags = 'com.apple.metadata:_kMDItemUserTags'
+    for k, kind in enumerate(kinds):
+        at = lambda i: f'{kind}/{i:02}.bin'
+        for i in range(16): w('same', os.path.join(SRC, kind, f'{i:02}.bin'), '/' + at(i))
+        if k > 1: w.no += 14
+        for f in sorted(os.listdir(new)): w('put', os.path.join(new, f), f'/{kind}/{f}')
+        w.model |= want(new, kind)
+        # Refused, and the files stay as they were.
+        w('patch', '/' + at(0), '100000', bit); w('patch', '/' + at(1), '1300000', bit); w('patch', '/' + at(2), '9000000', bit)
+        w('cut', '/' + at(3), '1000000'); w('cut', '/' + at(4), '5000000'); w('cut', '/' + at(5), '0'); w.no += 6
+        w.mv(at(6), at(6)[:-4] + ' другое имя.bin'); w.mv(at(7), f'Другая/{k}.bin'); w.rm(at(8)); w.rm(at(9)); w.rm(at(15))
+        w('link', '/' + at(10), f'/Другая/ссылка {k}.bin'); w.model[f'Другая/ссылка {k}.bin'] = w.model[at(10)]
+        w('attr', '/' + at(11), tags, bit); w.attrs[at(11), tags] = open(bit, 'rb').read()
+        w('marks', '/' + at(11), '2', '0'); w.marks[at(11)] = 2
+        w.gone.add(w.model.pop(at(12))); w.mv(f'{kind}/новый 2.bin', at(12))  # a plain file takes its place
+        other = f'Windows/Из Windows {k:03}.bin'
+        w.gone.add(w.model.pop(other)); w.mv(at(13), other)  # and it takes the place of a plain one
+
+
+def on_disk(p):
+    """Bytes a file takes on the disk."""
+    import ctypes
+    high = ctypes.c_ulong()
+    return ctypes.windll.kernel32.GetCompressedFileSizeW(p, ctypes.byref(high)) & 0xffff_ffff
 
 
 def s_photos(w):
@@ -495,7 +554,7 @@ def main(stand, name, cluster='4096'):
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)
     got = tree(v + '\\')
-    extras = extras_in_windows(w, v) if name == 'extras' else []
+    extras = extras_in_windows(w, v) if name in ('extras', 'packed') else []
     detach()
     v = attach('ReadWrite')
     try:

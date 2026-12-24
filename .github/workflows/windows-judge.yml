@@ -49,6 +49,7 @@ jobs:
           - { scenario: format, cluster: 4096 }
           - { scenario: logbody, cluster: 4096 }
           - { scenario: extras, cluster: 4096 }
+          - { scenario: packed, cluster: 4096 }
           - { scenario: photos, cluster: 4096 }
           - { scenario: pieces, cluster: 4096 }
           - { scenario: manypieces, cluster: 4096 }

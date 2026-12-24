@@ -261,6 +261,21 @@ impl Finder {
                 let id = self.v.find(up, name).map_err(|e| e.to_string())?;
                 self.v.set_size(id, num(size)?).map_err(|e| e.to_string())?;
             }
+            // Reads the file as it is; the pieces do not match those it lies in on the disk.
+            ["same", l, p] => {
+                let (want, id) = (fs::read(l).map_err(err(l))?, self.item(p)?);
+                let (mut buf, mut at) = (vec![0; 300_001], 0);
+                loop {
+                    let n = self.v.read(id, at as u64, &mut buf).map_err(|e| e.to_string())?;
+                    if want.get(at..at + n) != Some(&buf[..n]) || n == 0 && at < want.len() {
+                        return Err(format!("{p}: read otherwise than written, from byte {at}"));
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    at += n;
+                }
+            }
             ["rm", p] => {
                 let (up, name) = self.split(p)?;
                 self.v.remove(up, name).map_err(|e| e.to_string())?;
