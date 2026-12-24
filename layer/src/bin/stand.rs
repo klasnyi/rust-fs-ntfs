@@ -432,7 +432,14 @@ fn files<T: BlockIo>(
 
 /// The records that continue a file and that its list does not name: not yet or not any more.
 fn unnamed(all: &[F]) -> Vec<u64> {
-    let number = |reason: &str| reason.strip_prefix("extension record ")?.split(' ').next()?.parse().ok();
+    let number = |reason: &str| {
+        reason
+            .strip_prefix("extension record ")?
+            .split(' ')
+            .next()?
+            .parse()
+            .ok()
+    };
     all.iter()
         .filter_map(|f| match f {
             F::BadAttributeList { reason, .. } if reason.contains("which no $ATTRIBUTE_LIST entry") => number(reason),
@@ -560,7 +567,9 @@ fn states(
         if let Some(report) = &report {
             let unnamed = unnamed(&report.findings);
             for f in &report.findings {
-                let s = seen.entry(kind(f, &unnamed)).or_insert((0, format!("state {i}: {f:?}")));
+                let s = seen
+                    .entry(kind(f, &unnamed))
+                    .or_insert((0, format!("state {i}: {f:?}")));
                 s.0 += 1;
             }
             clean += report.findings.is_empty() as usize;

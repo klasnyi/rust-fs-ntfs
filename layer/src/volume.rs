@@ -11,6 +11,8 @@ use std::collections::HashMap;
 pub type Id = u64;
 
 pub const ROOT: Id = read::ROOT_RECORD_NUMBER;
+/// The kind of a name that Windows made up as the short one of another.
+const SHORT: u8 = 2;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -257,7 +259,45 @@ impl<R: Raw> Volume<R> {
         let id = self.find_path(&path)?;
         self.change(|d| remove(d, &path))?;
         self.forget(id);
+        self.remember(id)
+    }
+
+    /// A file that lost one of its names is known by another one, if it has any.
+    fn remember(&mut self, mut id: Id) -> Result<()> {
+        while id != ROOT && !self.items.contains_key(&id) {
+            let record = match self.record(id) {
+                Err(e) if e.kind() == Kind::NotFound => return Ok(()),
+                record => record?,
+            };
+            let names = write::read_file_names_by_record_number_io(&mut self.disk, record)?;
+            let Some(n) = names.into_iter().find(|n| n.namespace != SHORT) else {
+                return Ok(());
+            };
+            let up = match n.parent_reference & 0xffff_ffff_ffff {
+                ROOT => ROOT,
+                _ => n.parent_reference,
+            };
+            self.items.insert(id, (up, n.name));
+            id = up;
+        }
         Ok(())
+    }
+
+    /// `change` for a name. The content of a small file lies in its record and may leave no room
+    /// there for a longer name: then it moves out.
+    fn change_name(&mut self, path: &str, op: impl Fn(&mut Disk<R>) -> Result<()>) -> Result<()> {
+        match self.change(&op) {
+            Err(e) if e.to_string().contains("exceeds record capacity") => {
+                let record = self.find_path(path)? & 0xffff_ffff_ffff;
+                let content =
+                    read::read_attribute_value(&mut self.disk, record, AttrType::Data, None).map_err(|_| e)?;
+                self.change(|d| {
+                    write::promote_resident_data_to_nonresident_io(d, path, &content)?;
+                    op(d)
+                })
+            }
+            done => done,
+        }
     }
 
     /// Rename or move. With `replace`, a file or an empty folder in the way is replaced.
@@ -266,6 +306,8 @@ impl<R: Raw> Volume<R> {
         let id = self.find_path(&from)?;
         let gone = match self.find_path(&dest) {
             Ok(there) if there != id => Some(there),
+            // Another name of the same file: nothing to do. The same name in other letters is new.
+            Ok(_) if from == dest || from.to_lowercase() != dest.to_lowercase() => return Ok(()),
             Err(e) if e.kind() != Kind::NotFound => return Err(e),
             _ => None,
         };
@@ -288,7 +330,7 @@ impl<R: Raw> Volume<R> {
         // As long as the name itself: the engine can always change one for the other. The file in
         // the way goes only when the new one is in place, so what it frees is not needed at once.
         let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
-        self.change(|d| {
+        self.change_name(&from, |d| {
             write::drop_short_name_io(d, &from)?;
             if !replaces {
                 return go(d, &from, new);
@@ -297,13 +339,18 @@ impl<R: Raw> Volume<R> {
             remove(d, &dest)?;
             write::rename_io(d, &format!("{parent}{aside}"), new)
         })?;
-        gone.into_iter().for_each(|there| self.forget(there));
         self.items.insert(id, (to, new.to_string()));
+        if let Some(there) = gone {
+            self.forget(there);
+            self.remember(there)?;
+        }
         Ok(())
     }
 
     pub fn link(&mut self, folder: Id, name: &str, to: Id, new: &str) -> Result<()> {
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
-        self.change(|d| write::link_io(d, &from, &dest[..dest.len() - new.len()], new))
+        self.change_name(&from, |d| {
+            write::link_io(d, &from, &dest[..dest.len() - new.len()], new)
+        })
     }
 }

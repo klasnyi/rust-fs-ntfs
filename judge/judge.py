@@ -170,6 +170,13 @@ def s_ops(w):
 
 def s_short(w):
     """Windows gave every file a second, short name (8.3), as it does on many disks."""
+    # Another link of such a file, in the same folder: made and removed, made and left alone, renamed.
+    for i in (50, 51, 52):
+        k = f'Windows/Из Windows {i:03}.bin'
+        w('link', '/' + k, f'/Windows/вторая ссылка {i}.bin'); w.model[f'Windows/вторая ссылка {i}.bin'] = w.model[k]
+    w('rm', '/Windows/вторая ссылка 50.bin'); del w.model['Windows/вторая ссылка 50.bin']
+    w.mv('Windows/вторая ссылка 52.bin', 'Windows/ссылка с другим именем.bin')
+    w('rm', '/Windows/Из Windows 052.bin'); del w.model['Windows/Из Windows 052.bin']
     s_ops(w)
 
 
@@ -317,7 +324,7 @@ def cut(stand, name, every):
     print(r.stdout[:3000], r.stderr)
     assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
     # The stand looks at every state, Windows at forty of them.
-    signs = 'two owners', 'run list', 'attribute list', 'cannot be checked'
+    signs = 'two owners', 'run list', 'attribute list', 'cannot be checked', 'marked free'
     bad = [x for x in r.stdout.splitlines() if x.strip()[:1].isdigit() and 'BROKEN' in x and any(s in x for s in signs)]
     zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name != 'cut512' else [])
     bad += [x for x in r.stdout.splitlines() if x.startswith('states') and not all(z in x for z in zero)]
@@ -381,7 +388,8 @@ def main(stand, name, cluster='4096'):
     # A refused rename or removal leaves the old name: its content is still a content we know.
     known = set(m.values()) | w.old | w.gone if refused else set()
     strange = [k for k in got if k not in m and got[k] not in known]
-    wrong = [k for k in m if k in got and got[k] != m[k] and m[k] and got[k] not in known]
+    # What a refused operation should have replaced may still be there, and nothing else.
+    wrong = [k for k in m if k in got and got[k] != m[k] and m[k] and not (refused and got[k] in w.gone)]
     print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, strange {len(strange)}')
     print(' ', missing[:3], wrong[:3], strange[:3])
     print(f'chkdsk: read-only {c1.returncode}, /f {c2.returncode}')

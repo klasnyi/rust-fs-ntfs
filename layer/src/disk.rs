@@ -7,7 +7,8 @@
 //!  2. new records and folder blocks, whose content is on the disk by now;
 //!  3. records of files that were there, those that continue another one first;
 //!  4. blocks of folders, then records of folders, which make names lead to those records;
-//!  5. what is no longer used is given back.
+//!  5. records no longer used;
+//!  6. their places are given back.
 //!
 //! So wherever the power goes off, a name that was on the disk leads to a file that is whole.
 //! Something given back is not taken again before the giving back has reached the disk.
@@ -60,11 +61,11 @@ enum Step {
 
     Block,
     Folder,
-    /// "In use" bits: the added ones first, the removed ones last.
+    /// "In use" bits: the added ones with the content, the removed ones last, on their own.
     Bits,
 }
 
-const ORDER: [Step; 7] = [
+const ORDER: [Step; 8] = [
     Step::Content,
     Step::New,
     Step::Extension,
@@ -72,6 +73,7 @@ const ORDER: [Step; 7] = [
     Step::Block,
     Step::Folder,
     Step::Unused,
+    Step::Bits,
 ];
 
 #[derive(Clone)]
@@ -200,8 +202,7 @@ impl<R: Raw> Disk<R> {
                 let mut data = std::borrow::Cow::Borrowed(&w.data);
                 match (w.step, step) {
                     (Step::Bits, Step::Content) => data.to_mut().iter_mut().zip(&w.was).for_each(|(n, o)| *n |= o),
-                    (Step::Bits, Step::Unused) if w.was.iter().zip(&w.data).any(|(o, n)| o & !n != 0) => {}
-
+                    (Step::Bits, Step::Bits) if w.was.iter().zip(&w.data).all(|(o, n)| o & !n == 0) => continue,
                     (a, b) if a == b => {}
                     _ => continue,
                 }
@@ -238,7 +239,7 @@ impl<R: Raw> Disk<R> {
 
     /// The step for a whole record or folder block; `Content` for anything else.
     fn step_of(&mut self, offset: u64, buf: &[u8]) -> Result<Step, String> {
-        // The second test keeps out content that only looks like a folder block.
+        // The last test keeps out content that only looks like a folder block or a record.
         let words = buf.len() / 512 + 1;
         if buf.starts_with(b"INDX") && buf.len() == self.map.index_block && usize::from(buf[6]) == words {
             let mut now = [0; 4];
@@ -246,7 +247,7 @@ impl<R: Raw> Disk<R> {
             let new = !now.starts_with(b"INDX");
             return Ok(if new { Step::New } else { Step::Block });
         }
-        if !buf.starts_with(b"FILE") || buf.len() != self.map.record_size {
+        if !buf.starts_with(b"FILE") || buf.len() != self.map.record_size || usize::from(buf[6]) != words {
             return Ok(Step::Content);
         }
         if buf[0x16] & 1 == 0 {
@@ -478,6 +479,7 @@ mod tests {
     fn record(size: usize, used: bool, folder: bool) -> Vec<u8> {
         let mut r = vec![0; size];
         r[..4].copy_from_slice(b"FILE");
+        r[6] = (size / 512 + 1) as u8;
         r[0x16] = used as u8 | (folder as u8) << 1;
         r
     }
@@ -530,7 +532,7 @@ mod tests {
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "40+2", "|", "22+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "10+1", "24+1", "|"]
+            ["10+1", "40+2", "|", "22+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "24+1", "|", "10+1", "|"]
         );
         assert_eq!(d.raw.0[10 * 4096], 0b0110);
     }

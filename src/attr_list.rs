@@ -856,6 +856,25 @@ impl ListedFile {
         Ok(())
     }
 
+    /// Set the namespace of the `$FILE_NAME` called `name` in the directory
+    /// `parent_reference`, in whichever record holds it.
+    pub(crate) fn set_file_name_namespace(
+        &mut self,
+        parent_reference: u64,
+        name: &str,
+        namespace: u8,
+    ) -> Result<(), Error> {
+        for segment in &mut self.segments {
+            let found = crate::write::find_file_name_attr(&segment.bytes, parent_reference, name);
+            if let Some(value) = found.and_then(|loc| attr_io::resident_value_start(&loc)) {
+                segment.bytes[value + 0x41] = namespace;
+                segment.dirty = true;
+                return Ok(());
+            }
+        }
+        Err(Error::not_found(format!("no $FILE_NAME '{name}'")))
+    }
+
     /// Every `$FILE_NAME` of the file, from whichever record holds each,
     /// base or extension.
     pub(crate) fn file_names(&self) -> Result<Vec<crate::write::FileNameRecord>, Error> {
@@ -1227,8 +1246,13 @@ impl ListedFile {
                     let fits = value.len() as u64 <= allocated;
                     let known = !self.list_moved && {
                         let bitmap = crate::bitmap::locate_bitmap_io(io)?;
-                        let mut disk = OnDisk { io: &mut *io, and_waiting: false };
-                        let first = runs.first().ok_or(Error::io("the $ATTRIBUTE_LIST maps no clusters"))?;
+                        let mut disk = OnDisk {
+                            io: &mut *io,
+                            and_waiting: false,
+                        };
+                        let first = runs
+                            .first()
+                            .ok_or(Error::io("the $ATTRIBUTE_LIST maps no clusters"))?;
                         crate::bitmap::is_allocated_io(&mut disk, &bitmap, first.0)?
                     };
                     if known || !fits {
@@ -1278,7 +1302,8 @@ impl ListedFile {
         let cluster = self.params.cluster_size;
         let count = (len as u64).div_ceil(cluster).max(1);
         let bitmap = crate::bitmap::locate_bitmap_io(io)?;
-        let new = crate::write::take_clusters_io(io, &bitmap, &self.params, count, self.params.mft_lcn)?;
+        let new =
+            crate::write::take_clusters_io(io, &bitmap, &self.params, count, self.params.mft_lcn)?;
         let mapping = data_runs::encode_runs(&pieces::join(&[], &new))?;
         let current = self.list_location();
         let id = match current {

@@ -701,7 +701,15 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     if listed_regular_file_io(io, rec)? {
         if let Some(p) = pieces::resize_io(io, rec, |old| old.max(end))? {
             let (params, _) = read_mft_record_io(io, rec)?;
-            let written = write_into_runs_io(io, &params, &p.runs, p.sizes_in, p.initialized, offset, data)?;
+            let written = write_into_runs_io(
+                io,
+                &params,
+                &p.runs,
+                p.sizes_in,
+                p.initialized,
+                offset,
+                data,
+            )?;
             finish_data_write_io(io, rec)?;
             return Ok(written);
         }
@@ -851,10 +859,25 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
     let (params, record) = read_mft_record_io(io, record_number)?;
     if listed_regular_file_io(io, record_number)? {
         if let Some(old) = pieces::resize_io(io, record_number, |old| old)? {
-            if offset.checked_add(data.len() as u64).is_none_or(|end| end > old.size) {
-                return Err(Error::io(format!("write past EOF: offset={offset} len={} > {}", data.len(), old.size)));
+            if offset
+                .checked_add(data.len() as u64)
+                .is_none_or(|end| end > old.size)
+            {
+                return Err(Error::io(format!(
+                    "write past EOF: offset={offset} len={} > {}",
+                    data.len(),
+                    old.size
+                )));
             }
-            return write_into_runs_io(io, &params, &old.runs, old.sizes_in, old.initialized, offset, data);
+            return write_into_runs_io(
+                io,
+                &params,
+                &old.runs,
+                old.sizes_in,
+                old.initialized,
+                offset,
+                data,
+            );
         }
     }
 
@@ -902,7 +925,15 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
         return Err(Error::io("mapping_pairs range out of record"));
     }
     let runs = data_runs::decode_runs(&record[mapping_start..mapping_end])?;
-    write_into_runs_io(io, &params, &runs, record_number, initialized_length, offset, data)
+    write_into_runs_io(
+        io,
+        &params,
+        &runs,
+        record_number,
+        initialized_length,
+        offset,
+        data,
+    )
 }
 
 /// Write `data` at `offset` of a stream that `runs` map. `record_number` is the record that keeps
@@ -1557,7 +1588,9 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
         Err(e) => {
             let e = undo_cluster_allocation_io(io, &bm, &new, e);
             // A run list the record has no room for goes on in other records.
-            if e.to_string().contains(MAPPING_CAPACITY_EXCEEDED) && pieces::resize_io(io, record_number, |_| new_size)?.is_some() {
+            if e.to_string().contains(MAPPING_CAPACITY_EXCEEDED)
+                && pieces::resize_io(io, record_number, |_| new_size)?.is_some()
+            {
                 return Ok(new_size);
             }
             Err(e)
@@ -2599,7 +2632,10 @@ pub(crate) fn take_clusters_io<T: BlockIo + ?Sized>(
     hint: u64,
 ) -> Result<Vec<(u64, u64)>, Error> {
     // What was given back only in memory costs a flush, so it comes second.
-    let mut settled = crate::block_io::OnDisk { io: &mut *io, and_waiting: true };
+    let mut settled = crate::block_io::OnDisk {
+        io: &mut *io,
+        and_waiting: true,
+    };
     let runs = if let Some(lcn) = bitmap::find_free_run_io(&mut settled, bm, n, hint)? {
         vec![(lcn, n)]
     } else if let Some(lcn) = bitmap::find_free_run_io(settled.io, bm, n, hint)? {
@@ -2612,9 +2648,14 @@ pub(crate) fn take_clusters_io<T: BlockIo + ?Sized>(
     };
     for (i, &(lcn, count)) in runs.iter().enumerate() {
         // `$Bitmap` may describe a last, partial cluster that nothing can read or write (#223).
-        let taken = crate::mft_io::cluster_span(params, lcn, 0, 0, count * params.cluster_size, io.size())
-            .map_err(|e| e.context(format!("the {count} clusters at LCN {lcn} are not on the volume")))
-            .and_then(|_| bitmap::allocate_io(io, bm, lcn, count));
+        let taken =
+            crate::mft_io::cluster_span(params, lcn, 0, 0, count * params.cluster_size, io.size())
+                .map_err(|e| {
+                    e.context(format!(
+                        "the {count} clusters at LCN {lcn} are not on the volume"
+                    ))
+                })
+                .and_then(|_| bitmap::allocate_io(io, bm, lcn, count));
         if let Err(e) = taken {
             return Err(undo_cluster_allocation_io(io, bm, &runs[..i], e));
         }
@@ -5483,8 +5524,15 @@ pub fn read_file_names_io<T: BlockIo + ?Sized>(
     file_path: &str,
 ) -> Result<Vec<FileNameRecord>, Error> {
     let rec = resolve_path_to_record_number_io(io, file_path)?;
-    let (_, record) = read_mft_record_io(io, rec)?;
-    file_names_io(io, rec, &record)
+    read_file_names_by_record_number_io(io, rec)
+}
+
+pub fn read_file_names_by_record_number_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    record_number: u64,
+) -> Result<Vec<FileNameRecord>, Error> {
+    let (_, record) = read_mft_record_io(io, record_number)?;
+    file_names_io(io, record_number, &record)
 }
 
 /// Every `$FILE_NAME` of the file `rec`, whose base record is `record`:
@@ -8564,43 +8612,39 @@ pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result
     let (_, record) = read_mft_record_io(io, rec)?;
     let names = file_names_io(io, rec, &record)?;
     let counted = usize::from(u16::from_le_bytes([record[0x12], record[0x13]])) == names.len();
-    let Some(short) = names.into_iter().find(|n| {
-        n.namespace == DOS_NAMESPACE
-            && n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec
-            && n.name != basename
-    }) else {
+    let here = |n: &&FileNameRecord| n.parent_reference & 0x0000_FFFF_FFFF_FFFF == parent_rec;
+    let half = |namespace| names.iter().filter(here).find(|n| n.namespace == namespace);
+    let (Some(short), Some(long)) = (half(DOS_NAMESPACE), half(WIN32_NAMESPACE)) else {
         return Ok(false);
     };
-    if find_file_name_attr(&record, short.parent_reference, &short.name).is_none() {
-        return Err(Error::refused(format!(
-            "'{path}' keeps its short name in an extension record, which is not supported"
+    if short.name.eq_ignore_ascii_case(&basename) {
+        return Err(Error::not_found(format!(
+            "'{path}' is the short name of '{}'",
+            long.name
         )));
+    }
+    // Another link of the file has nothing to do with the pair.
+    let link = |n: &FileNameRecord| n.name == basename && n.namespace != WIN32_NAMESPACE;
+    if names.iter().filter(here).any(link) {
+        return Ok(false);
     }
     // A long name whose alias is gone stands alone: left as half of a pair, in
     // the record or in the index, chkdsk looks for the other half and calls it
     // a file name error.
-    let alone = crate::record_build::fn_namespace_for(&basename);
+    let alone = crate::record_build::fn_namespace_for(&long.name);
     remove_parent_index_entry_io(io, parent_rec, rec, &short.name)?;
-    set_index_entry_namespace_io(io, parent_rec, &basename, alone)?;
-    update_mft_record_io(io, rec, |record| {
-        let loc = find_file_name_attr(record, short.parent_reference, &short.name)
-            .ok_or_else(|| Error::io("the short name is gone"))?;
-        let used = u32::from_le_bytes(record[0x18..0x1C].try_into().expect("4 bytes")) as usize;
-        record.copy_within(loc.attr_offset + loc.attr_length..used, loc.attr_offset);
-        record[used - loc.attr_length..used].fill(0);
-        let left = (used - loc.attr_length) as u32;
-        record[0x18..0x1C].copy_from_slice(&left.to_le_bytes());
-        if let Some((loc, _)) = find_file_name_by_name(record, parent_rec, &basename) {
-            let value = attr_io::resident_value_start(&loc)
-                .ok_or_else(|| Error::io("a name with no value"))?;
-            record[value + 0x41] = alone;
-        }
-        if counted {
-            let links = u16::from_le_bytes([record[0x12], record[0x13]]) - 1;
+    set_index_entry_namespace_io(io, parent_rec, &long.name, alone)?;
+    let mut file = crate::attr_list::ListedFile::open(io, rec)?;
+    file.remove_file_name(short.parent_reference, &short.name)?;
+    file.set_file_name_namespace(long.parent_reference, &long.name, alone)?;
+    if !counted {
+        file.change_base(|record| {
+            let links = u16::from_le_bytes([record[0x12], record[0x13]]) + 1;
             record[0x12..0x14].copy_from_slice(&links.to_le_bytes());
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
+    file.commit(io)?;
     Ok(true)
 }
 
@@ -9676,6 +9720,8 @@ pub fn move_to_io<T: BlockIo + ?Sized>(
 
 /// `$FILE_NAME.namespace` of a DOS 8.3 alias kept beside a WIN32 name.
 const DOS_NAMESPACE: u8 = 2;
+/// The long half of a pair whose other half is a DOS name.
+const WIN32_NAMESPACE: u8 = 1;
 
 /// Whether the file holds a DOS 8.3 name in directory `parent_rec`, in its
 /// base record or, through its `$ATTRIBUTE_LIST`, an extension record.

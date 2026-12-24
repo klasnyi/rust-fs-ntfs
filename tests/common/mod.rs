@@ -148,13 +148,17 @@ pub fn read_listed_file(ntfs: &Ntfs, reader: &mut Reader, image: &str, path: &st
         .into_iter()
         .find(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
         .expect("the list names the unnamed $DATA");
-    let (_, record) = fs_ntfs::mft_io::read_mft_record_io(&mut io, first.record_number).expect("read its record");
+    let (_, record) =
+        fs_ntfs::mft_io::read_mft_record_io(&mut io, first.record_number).expect("read its record");
     let loc = attr_io::find_attribute(&record, AttrType::Data, None).expect("the unnamed $DATA");
     let mut all = read_file_all(ntfs, reader, path);
     if !loc.is_resident {
         let at = loc.attr_offset + attr_io::attr_off::NONRES_INITIALIZED_LENGTH;
         let valid = u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
-        assert!(valid <= all.len() as u64, "initialized past the end of the file");
+        assert!(
+            valid <= all.len() as u64,
+            "initialized past the end of the file"
+        );
         all[valid as usize..].fill(0);
     }
     all

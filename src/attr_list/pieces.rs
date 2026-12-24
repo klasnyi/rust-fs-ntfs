@@ -46,7 +46,9 @@ pub(crate) fn resize_io<T: BlockIo + ?Sized>(
     if size == old.size {
         return Ok(Some(old));
     }
-    let done = file.resize(io, &old, size).and_then(|freed| Ok((freed, file.pieces()?)));
+    let done = file
+        .resize(io, &old, size)
+        .and_then(|freed| Ok((freed, file.pieces()?)));
     match done {
         Ok((freed, now)) => {
             file.commit(io)?;
@@ -58,7 +60,11 @@ pub(crate) fn resize_io<T: BlockIo + ?Sized>(
 }
 
 /// Whether the disk itself holds the record in use, whatever waits in memory.
-pub(super) fn in_use_on_disk<T: BlockIo + ?Sized>(io: &mut T, params: &BootParams, number: u64) -> Result<bool, Error> {
+pub(super) fn in_use_on_disk<T: BlockIo + ?Sized>(
+    io: &mut T,
+    params: &BootParams,
+    number: u64,
+) -> Result<bool, Error> {
     let mut head = [0; 0x18];
     let at = crate::mft_io::mft_record_offset_io(io, params, number)?;
     io.read_on_disk(at, &mut head)?;
@@ -85,10 +91,21 @@ fn extent(runs: &[DataRun], like: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     let lowest = runs.first().map_or(0, |r| r.starting_vcn);
     let next = runs.last().map_or(0, |r| r.starting_vcn + r.length);
     let mapping = encode_extent(runs, lowest)?;
-    let mut attr = build_nonresident_attribute(AttrType::Data as u32, None, 0, 0, 0, 0, next as i64 - 1, &mapping)?;
-    attr[attr_off::NONRES_FIRST_VCN..attr_off::NONRES_FIRST_VCN + 8].copy_from_slice(&lowest.to_le_bytes());
+    let mut attr = build_nonresident_attribute(
+        AttrType::Data as u32,
+        None,
+        0,
+        0,
+        0,
+        0,
+        next as i64 - 1,
+        &mapping,
+    )?;
+    attr[attr_off::NONRES_FIRST_VCN..attr_off::NONRES_FIRST_VCN + 8]
+        .copy_from_slice(&lowest.to_le_bytes());
     if let Some(like) = like.filter(|_| lowest == 0) {
-        attr[attr_off::NONRES_ALLOCATED_LENGTH..HEADER].copy_from_slice(&like[attr_off::NONRES_ALLOCATED_LENGTH..HEADER]);
+        attr[attr_off::NONRES_ALLOCATED_LENGTH..HEADER]
+            .copy_from_slice(&like[attr_off::NONRES_ALLOCATED_LENGTH..HEADER]);
     }
     Ok(attr)
 }
@@ -134,7 +151,12 @@ impl ListedFile {
     }
 
     /// Returns the clusters to give back once the change is on the disk.
-    fn resize<T: BlockIo + ?Sized>(&mut self, io: &mut T, old: &Pieces, size: u64) -> Result<Vec<(u64, u64)>, Error> {
+    fn resize<T: BlockIo + ?Sized>(
+        &mut self,
+        io: &mut T,
+        old: &Pieces,
+        size: u64,
+    ) -> Result<Vec<(u64, u64)>, Error> {
         let cluster = self.params.cluster_size;
         let have: u64 = old.runs.iter().map(|r| r.length).sum();
         let want = size.div_ceil(cluster);
@@ -159,7 +181,10 @@ impl ListedFile {
         for (field, value) in [
             (attr_off::NONRES_ALLOCATED_LENGTH, allocated * cluster),
             (attr_off::NONRES_DATA_LENGTH, size),
-            (attr_off::NONRES_INITIALIZED_LENGTH, old.initialized.min(size)),
+            (
+                attr_off::NONRES_INITIALIZED_LENGTH,
+                old.initialized.min(size),
+            ),
         ] {
             let at = first.loc.attr_offset + field;
             segment.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
@@ -169,7 +194,11 @@ impl ListedFile {
     }
 
     /// Map the clusters `new` after those the stream has.
-    fn lengthen<T: BlockIo + ?Sized>(&mut self, io: &mut T, new: &[(u64, u64)]) -> Result<(), Error> {
+    fn lengthen<T: BlockIo + ?Sized>(
+        &mut self,
+        io: &mut T,
+        new: &[(u64, u64)],
+    ) -> Result<(), Error> {
         let last = self.extents(AttrType::Data, "")?.pop();
         self.renew(io, last.ok_or(Error::io("a stream without extents"))?)?;
         let extents = self.extents(AttrType::Data, "")?;
@@ -183,7 +212,9 @@ impl ListedFile {
             n = fit(&all, FIRST_EXTENT)?;
         }
         if n == 0 {
-            return Err(Error::no_space("the file's record has no room for one more piece"));
+            return Err(Error::no_space(
+                "the file's record has no room for one more piece",
+            ));
         }
         let (kept, mut rest) = all.split_at(n);
         if kept != old {
@@ -219,7 +250,10 @@ impl ListedFile {
             let mut extents = self.extents(AttrType::Data, "")?;
             let last = extents.pop().ok_or(Error::io("a stream without extents"))?;
             let runs = self.extent_runs(&last)?;
-            if runs.last().is_none_or(|r| r.starting_vcn + r.length <= want) {
+            if runs
+                .last()
+                .is_none_or(|r| r.starting_vcn + r.length <= want)
+            {
                 return Ok(());
             }
             let last = self.renew(io, last)?;
@@ -257,11 +291,16 @@ impl ListedFile {
 
     fn drop_attribute(&mut self, found: &Found) -> Result<(), Error> {
         let segment = &mut self.segments[found.segment];
-        write::remove_listed_attribute_at(&mut segment.bytes, found.loc.attr_offset, found.loc.attr_length)?;
+        write::remove_listed_attribute_at(
+            &mut segment.bytes,
+            found.loc.attr_offset,
+            found.loc.attr_length,
+        )?;
         segment.dirty = true;
         let number = segment.number;
         self.entries.retain(|e| {
-            (e.record_number(), e.type_code, e.attribute_id) != (number, found.loc.type_code, found.loc.attribute_id)
+            (e.record_number(), e.type_code, e.attribute_id)
+                != (number, found.loc.type_code, found.loc.attribute_id)
         });
         Ok(())
     }
@@ -281,18 +320,34 @@ impl ListedFile {
         let reference = self.segments[new].reference();
         let first = |record: &[u8]| attr_io::iter_attributes(record).next();
         while let Some(loc) = first(&self.segments[old].bytes) {
-            let attr = self.segments[old].bytes[loc.attr_offset..loc.attr_offset + loc.attr_length].to_vec();
-            write::remove_listed_attribute_at(&mut self.segments[old].bytes, loc.attr_offset, loc.attr_length)?;
+            let attr = self.segments[old].bytes[loc.attr_offset..loc.attr_offset + loc.attr_length]
+                .to_vec();
+            write::remove_listed_attribute_at(
+                &mut self.segments[old].bytes,
+                loc.attr_offset,
+                loc.attr_length,
+            )?;
             let to = &mut self.segments[new].bytes;
-            crate::attr_resize::insert_attribute_listed_typed(to, &attr, self.upcase.as_ref()).map_err(Error::from)?;
+            crate::attr_resize::insert_attribute_listed_typed(to, &attr, self.upcase.as_ref())
+                .map_err(Error::from)?;
             reserve_attribute_id(to, loc.attribute_id)?;
         }
         self.segments[old].dirty = true;
-        for e in self.entries.iter_mut().filter(|e| e.record_number() == number) {
+        for e in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.record_number() == number)
+        {
             e.reference = reference;
         }
-        let loc = find_by_id(&self.segments[new].bytes, found.loc.type_code, found.loc.attribute_id)
-            .ok_or(Error::io("an attribute was lost on its way to a new record"))?;
+        let loc = find_by_id(
+            &self.segments[new].bytes,
+            found.loc.type_code,
+            found.loc.attribute_id,
+        )
+        .ok_or(Error::io(
+            "an attribute was lost on its way to a new record",
+        ))?;
         Ok(Found { segment: new, loc })
     }
 }
