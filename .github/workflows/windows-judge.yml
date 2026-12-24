@@ -45,8 +45,12 @@ jobs:
           - { scenario: folder, cluster: 4096 }
           - { scenario: many, cluster: 4096 }
           - { scenario: photos, cluster: 4096 }
-          - { scenario: cut, cluster: 4096 }
-          - { scenario: cut512, cluster: 4096 }
+          - { scenario: cut, cluster: 1 }
+          - { scenario: cut, cluster: 10 }
+          - { scenario: cut, cluster: 100 }
+          - { scenario: cut512, cluster: 1 }
+          - { scenario: cut512, cluster: 10 }
+          - { scenario: cut512, cluster: 100 }
     steps:
       - uses: actions/checkout@v4
         with:

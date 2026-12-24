@@ -3,7 +3,7 @@
 Windows makes the disk and puts files on it, the engine changes it, then two judges that
 are not us look at the result: chkdsk, and every file's SHA-256 read by Windows' own driver.
 
-Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size]
+Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go]
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
 something. 2: damage. The last line says which.
 """
@@ -38,6 +38,13 @@ def detach():
     assert r.returncode == 0, r.stderr
 
 
+def problems(chkdsk):
+    """What chkdsk says, without its progress."""
+    lines = [x.strip() for x in chkdsk.stdout.replace('\r', '\n').splitlines()]
+    dull = ('Progress:', 'Phase duration', 'Total duration', 'Stage ', 'The type of', 'Volume label', 'WARNING', 'Running CHKDSK')
+    return '\n'.join(dict.fromkeys(x for x in lines if x and not x.startswith(dull) and 'processed' not in x and 'KB ' not in x and 'allocation unit' not in x))[:1500]
+
+
 def digest(p):
     try:
         with open(p, 'rb') as f:
@@ -65,7 +72,7 @@ def files(sub, sizes, name):
     return d
 
 
-def new_disk(cluster, mb):
+def new_disk(cluster, mb, count=60, largest=200_000):
     """Windows formats the disk and writes the first files."""
     shutil.rmtree(W, ignore_errors=True)
     os.makedirs(SRC)
@@ -73,7 +80,7 @@ def new_disk(cluster, mb):
              'convert mbr', 'create partition primary', f'format fs=ntfs unit={cluster} label=JUDGE quick', 'assign')
     detach()
     v = attach('ReadWrite')
-    shutil.copytree(files('win', [R.randrange(200_000) for _ in range(60)], 'Из Windows {:03}.bin'), v + '\\Windows')
+    shutil.copytree(files('win', [R.randrange(largest) for _ in range(count)], 'Из Windows {:03}.bin'), v + '\\Windows')
     detach()
     with open(IMG, 'rb') as f:
         mbr = f.read(512)
@@ -107,6 +114,8 @@ class Work:
         r = run(stand, 'run', IMG, str(self.off), p, '--sync', 'none', *more)
         assert r.returncode in (0, 1), r.stderr
         refused = r.stderr.splitlines()
+        # A copy that was refused in the middle leaves a part of the file; Finder removes it.
+        for k in [k for k in self.model if any(x.startswith(f'refused: /{k}: ') for x in refused)]: self.model[k] = None
         print('the engine:', r.stdout.strip())
         for x in refused[:4]: print('  ' + x[:300])
         return len(refused)
@@ -171,11 +180,11 @@ def break_disk(off):
         f.write(bytes(4096))
 
 
-def cut(stand, name):
+def cut(stand, name, every):
     """The power goes off in the middle of the work and the disk goes straight to Windows:
     chkdsk must repair it, and every file that was there before must still be somewhere on it.
     'cut' tears writes by 4096 bytes, as disks do; 'cut512' by single sectors, the worst case."""
-    off = new_disk('4096', 96)
+    off = new_disk('4096', 96, 400, 20_000)
     w, old = Work(off), tree(os.path.join(SRC, 'win'))
     w.put(files('new', [R.choice([0, 300, 5000, 60_000, 400_000]) for _ in range(40)], 'новый {:03}.bin'), 'Новое')
     w('mkdir', '/Папка')
@@ -183,13 +192,17 @@ def cut(stand, name):
     for k in names[:10]: w.mv(k, k[:-4] + ' другое имя.bin')
     for i, k in enumerate(names[10:20]): w.mv(k, f'Папка/{i}.bin')
     for i in range(15): w.rm(f'Новое/новый {i:03}.bin')
+    # The folder with old names is large enough for its blocks to split and to join.
+    more = files('more', [100] * 120, 'Из Windows {:03} и ещё один.bin')
+    for f in sorted(os.listdir(more)): w('put', os.path.join(more, f), '/Windows/' + f)
+    for k in names[100:200]: w.mv(k, 'Папка/' + k[8:])
     w('mv', '/Новое', '/Папка/Внутри')
     log, saved, start = os.path.join(W, 'log'), os.path.join(W, 'states'), os.path.join(W, 'start.vhd')
     os.makedirs(saved)
     shutil.copy(IMG, start)
-    assert not w.run(stand, '--log', log), 'the run itself was refused'
-    r = run(stand, 'states', start, str(off), log, '--tear', '4096' if name == 'cut' else '512', '--save', saved, '30')
-    print(r.stdout, r.stderr)
+    assert not w.run(stand, '--log', log, '--every', every), 'the run itself was refused'
+    r = run(stand, 'states', start, str(off), log, '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
+    print(r.stdout[:3000], r.stderr)
     lost = unrepaired = unmarked = 0
     for s in sorted(os.listdir(saved)):
         shutil.move(os.path.join(saved, s), IMG)
@@ -202,7 +215,7 @@ def cut(stand, name):
         gone = [k for k, h in old.items() if h not in got]
         lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + (not marked and c.returncode != 0)
         print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}')
-        if gone: print(c.stdout[-1200:])
+        if gone: print(problems(c))
     print(f'VERDICT: old files gone in {lost} states, not repaired {unrepaired}, damaged and not marked {unmarked}')
     return 2 if lost or unrepaired or unmarked else 0
 
@@ -213,7 +226,7 @@ MB = {'photos': 520, 'many': 300, 'folder': 200}
 def main(stand, name, cluster='4096'):
     stand = os.path.abspath(stand)
     if name.startswith('cut'):
-        return cut(stand, name)
+        return cut(stand, name, cluster)
     off = new_disk(cluster, MB.get(name, 400))
     w = Work(off)
     globals()['s_' + name](w)
@@ -231,14 +244,14 @@ def main(stand, name, cluster='4096'):
         print('Windows cannot write:', x); got['Windows cannot write'] = '-'
     c2 = run('chkdsk', v, '/f', '/x')
     detach()
-    wrong = [k for k in m if k in got and got[k] != m[k]]
+    wrong = [k for k in m if k in got and got[k] != m[k] and m[k]]
     missing = [k for k in m if k not in got]
     # A refused rename leaves the old name: its content is still a content we know.
     strange = [k for k in got if k not in m and not (refused and got[k] in m.values())]
     print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, strange {len(strange)}')
     print(' ', missing[:3], wrong[:3], strange[:3])
     print(f'chkdsk: read-only {c1.returncode}, /f {c2.returncode}')
-    if c1.returncode or c2.returncode: print(c1.stdout[-1500:], c2.stdout[-1500:])
+    if c1.returncode or c2.returncode: print(problems(c1), '\n--- /f\n' + problems(c2))
     if name == 'damage':
         sees = c1.returncode and c2.returncode
         print('VERDICT:', 'the judge sees damage' if sees else 'THE JUDGE IS BLIND')

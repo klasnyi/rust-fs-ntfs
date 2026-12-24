@@ -1,9 +1,9 @@
 //! One open NTFS volume. Items are known by their record number, as FSKit knows them.
 
-use crate::disk::{Disk, Raw};
+use crate::disk::{Disk, Map, Raw};
 use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::error::{Error, Kind};
-use fs_ntfs::{bitmap, fsck, read, write};
+use fs_ntfs::{bitmap, fsck, mft_bitmap, read, write};
 use std::collections::HashMap;
 
 pub const ROOT: u64 = read::ROOT_RECORD_NUMBER;
@@ -15,6 +15,25 @@ pub struct Info {
     pub free: u64,
     pub block: u32,
     pub label: String,
+}
+
+/// Where the "in use" bits are now; the bits of the records move as the volume fills.
+fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
+    let clusters = bitmap::locate_bitmap_io(disk)?;
+    let records = mft_bitmap::locate_io(disk)?;
+    let size = clusters.params.cluster_size;
+    let mut runs = clusters.runs;
+    if let mft_bitmap::MftBitmapLayout::NonResident { runs: more, .. } = records.layout {
+        runs.extend(more);
+    }
+    let bitmaps = runs
+        .iter()
+        .filter_map(|r| r.lcn.map(|l| (l * size, (l + r.length) * size)))
+        .collect();
+    Ok(Map {
+        record_size: clusters.params.file_record_size as usize,
+        bitmaps,
+    })
 }
 
 pub struct Volume<R: Raw> {
@@ -44,10 +63,10 @@ impl<R: Raw> Volume<R> {
 
     /// Everything is on the disk and the volume is marked as closed.
     pub fn close(&mut self) -> Result<()> {
-        self.disk.flush()?;
+        self.disk.commit()?;
         if self.marked {
             fsck::clear_dirty_io(&mut self.disk)?;
-            self.disk.flush()?;
+            self.disk.commit()?;
             self.marked = false;
         }
         Ok(())
@@ -74,9 +93,10 @@ impl<R: Raw> Volume<R> {
         }
         if !self.marked {
             fsck::set_dirty_io(&mut self.disk)?;
-            self.disk.flush()?;
+            self.disk.commit()?;
             self.marked = true;
         }
+        self.disk.map = map(&mut self.disk)?;
         Ok(&mut self.disk)
     }
 

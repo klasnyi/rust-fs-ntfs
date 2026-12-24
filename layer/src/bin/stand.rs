@@ -1,8 +1,9 @@
 //! The test stand: works on an image through the layer, as Finder will, and remembers every write.
 //!
-//!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>]
+//!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N]
 //!   stand states <image before the run> <offset> <log> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
+//! `--every N` sends the changes to the disk after every N operations, as time does in real work.
 //! A script has one operation per line, fields split by tabs:
 //!   mkdir P | put LOCAL P | tree LOCAL P | patch P OFFSET LOCAL | cut P SIZE | rm P | mv A B | link A B
 //! `states` cuts the run at every barrier, keeps a random part of the writes after it, as a power
@@ -125,13 +126,6 @@ impl Raw for Image {
             _ => self.file.sync_all().map_err(err("barrier")),
         }
     }
-    fn flush(&mut self) -> Res<()> {
-        self.note(b'|', 0, &[])?;
-        if self.sync == "none" {
-            return Ok(());
-        }
-        self.file.sync_all().map_err(err("flush"))
-    }
 }
 
 /// The names looked up so far, as the system keeps them for Finder.
@@ -139,6 +133,8 @@ struct Finder {
     v: Volume<Image>,
     seen: HashMap<String, u64>,
     refused: usize,
+    every: usize,
+    done: usize,
 }
 
 impl Finder {
@@ -204,8 +200,17 @@ impl Finder {
             if let Err(e) = r {
                 self.refuse(&e);
             }
+            self.tick();
         }
         Ok(())
+    }
+
+    /// One operation is over.
+    fn tick(&mut self) {
+        self.done += 1;
+        if self.done % self.every == 0 {
+            self.v.disk.commit().unwrap();
+        }
     }
 
     fn refuse(&mut self, what: &str) {
@@ -256,7 +261,14 @@ impl Finder {
     }
 }
 
-fn run(image: &str, offset: u64, script: &str, sync: &str, log: Option<&str>) -> Res<i32> {
+fn run(
+    image: &str,
+    offset: u64,
+    script: &str,
+    sync: &str,
+    log: Option<&str>,
+    every: usize,
+) -> Res<i32> {
     let (mut raw, size) = Image::open(image, offset, true)?;
     raw.sync = sync.into();
     if let Some(l) = log {
@@ -268,6 +280,8 @@ fn run(image: &str, offset: u64, script: &str, sync: &str, log: Option<&str>) ->
         v,
         seen: HashMap::new(),
         refused: 0,
+        every,
+        done: 0,
     };
     let t = Instant::now();
     for line in fs::read_to_string(script)
@@ -278,6 +292,7 @@ fn run(image: &str, offset: u64, script: &str, sync: &str, log: Option<&str>) ->
         if let Err(e) = f.one(line) {
             f.refuse(&format!("{line}: {e}"));
         }
+        f.tick();
     }
     f.v.close().map_err(|e| format!("not closed: {e}"))?;
     let (refused, r) = (f.refused, &mut f.v.disk.raw);
@@ -508,7 +523,12 @@ fn states(
             s.0 += 1;
         }
         clean += report.findings.is_empty() as usize;
-        unmarked += (!report.findings.is_empty() && !report.dirty) as usize;
+        // The mark itself is two writes; between them only its copy differs.
+        let real = report
+            .findings
+            .iter()
+            .any(|f| !matches!(f, F::MirrorMismatch { record: 3 }));
+        unmarked += (real && !report.dirty) as usize;
         if i % every == 0 {
             let mut now = BTreeMap::new();
             let r = files(&mut cut, ROOT, "", &mut now);
@@ -569,6 +589,7 @@ fn main() {
             script,
             opt("--sync", 1).unwrap_or("full"),
             opt("--log", 1),
+            opt("--every", 1).map_or(usize::MAX, |s| s.parse().unwrap()),
         ),
         ["states", image, offset, log, ..] => {
             let save = opt("--save", 1).map(|d| (d, opt("--save", 2).unwrap().parse().unwrap()));
