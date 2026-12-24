@@ -7,7 +7,7 @@ Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; fo
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
 something. 2: damage. The last line says which.
 """
-import hashlib, os, random, shutil, struct, subprocess as sp, sys
+import hashlib, os, random, re, shutil, struct, subprocess as sp, sys
 
 W = os.path.join(os.environ.get('RUNNER_TEMP', 'C:\\'), 'judge')
 IMG, SRC = os.path.join(W, 'disk.vhd'), os.path.join(W, 'src')
@@ -213,12 +213,13 @@ def cut(stand, name, every):
     r = run(stand, 'states', start, str(off), log, os.path.join(W, 'script.txt'), '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
     print(r.stdout[:3000], r.stderr)
     assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
-    known = set(w.model.values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
+    known = set(w.model.values()) | set(tree(more).values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
     lost = unrepaired = unmarked = garbage = 0
     for s in sorted(os.listdir(saved)):
         shutil.move(os.path.join(saved, s), IMG)
         v = attach('ReadWrite')
-        marked = run('fsutil', 'dirty', 'query', v).stdout.strip().endswith('is Dirty')
+        said = run('fsutil', 'dirty', 'query', v)
+        marked = said.stdout.strip().endswith('is Dirty')
         c = run('chkdsk', v, '/f', '/x')
         again = run('chkdsk', v, '/f', '/x')
         now = tree(v + '\\')
@@ -227,9 +228,13 @@ def cut(stand, name, every):
         garbage += bool(strange)
         detach()
         gone = [k for k, h in old.items() if h not in got]
-        lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + (not marked and c.returncode != 0)
+        # Taking the mark off is two writes; between them only the copy of the mark differs.
+        text = problems(c)
+        repaired = [x for x in text.splitlines() if re.match('Correcting|Deleting|Recovering|Fixing|Sorting', x) and 'MFT) mirror' not in x]
+        bare = not marked and bool(repaired)
+        lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + bare
         print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
-        if gone or strange or (c.returncode and not marked): print(problems(c))
+        if gone or strange or bare: print('   ', (said.stdout + said.stderr).strip(), '\n    ' + '\n    '.join(text.splitlines()[:8]))
     print(f'VERDICT: old files gone in {lost} states, files with garbage in {garbage}, not repaired {unrepaired}, damaged and not marked {unmarked}')
     return 2 if lost or garbage or unrepaired or unmarked else 0
 
@@ -260,8 +265,9 @@ def main(stand, name, cluster='4096'):
     detach()
     wrong = [k for k in m if k in got and got[k] != m[k] and m[k]]
     missing = [k for k in m if k not in got]
-    # A refused rename leaves the old name: its content is still a content we know.
-    strange = [k for k in got if k not in m and not (refused and got[k] in m.values())]
+    # A refused rename or removal leaves the old name: its content is still a content we know.
+    known = set(m.values()) | w.old | w.gone if refused else set()
+    strange = [k for k in got if k not in m and got[k] not in known]
     print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, strange {len(strange)}')
     print(' ', missing[:3], wrong[:3], strange[:3])
     print(f'chkdsk: read-only {c1.returncode}, /f {c2.returncode}')

@@ -4,9 +4,10 @@
 //! in memory and go to the disk together, in steps with a barrier after each:
 //!
 //!  1. content, and clusters and records being taken into use (nothing given back yet);
-//!  2. records of files;
-//!  3. blocks of folders, then records of folders, which make names lead to those records;
-//!  4. what is no longer used is given back.
+//!  2. new records and folder blocks, whose content is on the disk by now;
+//!  3. records of files that were there;
+//!  4. blocks of folders, then records of folders, which make names lead to those records;
+//!  5. what is no longer used is given back.
 //!
 //! So wherever the power goes off, a name that was on the disk leads to a file that is whole.
 //! Something given back is not taken again before the giving back has reached the disk.
@@ -59,7 +60,14 @@ enum Step {
     Bits,
 }
 
-const ORDER: [Step; 5] = [Step::New, Step::File, Step::Block, Step::Folder, Step::Unused];
+const ORDER: [Step; 6] = [
+    Step::Content,
+    Step::New,
+    Step::File,
+    Step::Block,
+    Step::Folder,
+    Step::Unused,
+];
 
 #[derive(Clone)]
 struct Waiting {
@@ -186,9 +194,9 @@ impl<R: Raw> Disk<R> {
             for (&at, w) in waiting {
                 let mut data = std::borrow::Cow::Borrowed(&w.data);
                 match (w.step, step) {
-                    (Step::Bits, Step::New) => data.to_mut().iter_mut().zip(&w.was).for_each(|(n, o)| *n |= o),
+                    (Step::Bits, Step::Content) => data.to_mut().iter_mut().zip(&w.was).for_each(|(n, o)| *n |= o),
                     (Step::Bits, Step::Unused) if w.was.iter().zip(&w.data).any(|(o, n)| o & !n != 0) => {}
-                    (Step::Content, Step::New) => {}
+
                     (a, b) if a == b => {}
                     _ => continue,
                 }
@@ -205,7 +213,7 @@ impl<R: Raw> Disk<R> {
             if wrote {
                 self.write_disk(start, &run)?;
             }
-            if wrote || (step == Step::New && self.unordered) {
+            if wrote || (step == Step::Content && self.unordered) {
                 self.raw.barrier()?;
                 self.unordered = false;
             }
@@ -486,7 +494,7 @@ mod tests {
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "20+1", "22+1", "24+1", "28+1", "30+1", "|"],
+            ["10+1", "|", "20+1", "22+1", "24+1", "28+1", "30+1", "|"],
             "new things go first"
         );
         d.raw.1.clear();
