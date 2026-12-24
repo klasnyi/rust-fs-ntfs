@@ -201,6 +201,23 @@ def s_damage(w):
     s_tree(w)
 
 
+def names(off, *records):
+    """The link count and the names in file records, as they lie on the disk."""
+    with open(IMG, 'rb') as f:
+        f.seek(off); b = f.read(512)
+        mft = off + struct.unpack('<Q', b[48:56])[0] * struct.unpack('<H', b[11:13])[0] * b[13]
+        for n in records:
+            f.seek(mft + n * 1024); q = f.read(1024)
+            at, out = struct.unpack('<H', q[20:22])[0], []
+            while at < 1000 and q[at:at + 4] != b'\xff' * 4:
+                kind, size = struct.unpack('<II', q[at:at + 8])
+                if kind == 0x30:
+                    v = at + struct.unpack('<H', q[at + 20:at + 22])[0]
+                    out.append((q[v + 65], q[v + 66:v + 66 + 2 * q[v + 64]].decode('utf-16le', 'replace')))
+                at += size
+            print(f'  record {n:X}: links {struct.unpack("<H", q[18:20])[0]}, in use {q[22] & 1}, names {out}')
+
+
 def break_disk(off):
     with open(IMG, 'r+b') as f:
         f.seek(off); b = f.read(512)
@@ -273,7 +290,9 @@ def main(stand, name, cluster='4096'):
     off = new_disk(cluster, MB.get(name, 400) + (700 if name == 'folder' and cluster != '4096' else 0), short=name == 'short')
     w = Work(off)
     globals()['s_' + name](w)
+    if name == 'short': names(off, 0x27, 0x3B, 0x50)
     refused, m = w.run(stand), w.model
+    if name == 'short': names(off, 0x27, 0x3B, 0x50)
     if name == 'damage': break_disk(off)
 
     v = attach('ReadOnly')
