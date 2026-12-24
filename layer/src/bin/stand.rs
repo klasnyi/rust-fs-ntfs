@@ -410,6 +410,8 @@ fn kind(f: &F) -> &'static str {
         F::ClustersInUseMarkedFree { .. } => "BROKEN: used clusters marked free",
         F::IndexEntryMissingFileName { .. } => "BROKEN: a name without a file",
         F::BadRunList { .. } | F::RunOutsideVolume { .. } => "BROKEN run list",
+        // The file no longer has a list; its old part is given back at the last step.
+        F::BadAttributeList { reason, .. } if reason.contains("has no readable base") => "harmless: a part nobody uses",
         F::BadAttributeList { .. } => "BROKEN attribute list",
         F::DirectoryIndexUnreadable { .. } => "BROKEN folder",
         F::LinkCountDrift { .. } => "link count differs",

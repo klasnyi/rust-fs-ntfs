@@ -251,7 +251,10 @@ def cut(stand, name, every):
     print(r.stdout[:3000], r.stderr)
     assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
     # The stand looks at every state, Windows at forty of them.
-    bad = [x for x in r.stdout.splitlines() if 'two owners' in x or 'run list' in x or 'broken and not marked' in x and 'broken and not marked 0' not in x]
+    signs = 'two owners', 'run list', 'attribute list', 'cannot be checked'
+    bad = [x for x in r.stdout.splitlines() if x.strip()[:1].isdigit() and 'BROKEN' in x and any(s in x for s in signs)]
+    zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name == 'cut' else [])
+    bad += [x for x in r.stdout.splitlines() if x.startswith('states') and not all(z in x for z in zero)]
     known = set(w.model.values()) | set(tree(more).values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
     lost = unrepaired = unmarked = garbage = 0
     for s in sorted(os.listdir(saved)):
