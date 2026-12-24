@@ -545,7 +545,7 @@ pub fn plan_format(
     let logfile_clusters: u64 = LOGFILE_TARGET_BYTES.div_ceil(cluster_size as u64);
 
     let bitmap_lcn = logfile_lcn + logfile_clusters;
-    let bitmap_bytes: u64 = cluster_count.div_ceil(8);
+    let bitmap_bytes: u64 = bitmap_len(cluster_count);
     let bitmap_clusters: u64 = bitmap_bytes.div_ceil(cluster_size as u64);
 
     let upcase_lcn = bitmap_lcn + bitmap_clusters;
@@ -648,6 +648,12 @@ pub fn plan_format(
     })
 }
 
+/// `$Bitmap` is whole 64-bit words long, as Windows keeps it: with a byte
+/// left over chkdsk reports "The Volume Bitmap is incorrect".
+fn bitmap_len(cluster_count: u64) -> u64 {
+    cluster_count.div_ceil(64) * 8
+}
+
 /// `$MFT`'s own `$BITMAP` takes one cluster.
 const MFT_BITMAP_CLUSTERS: u64 = 1;
 
@@ -725,7 +731,7 @@ pub fn format_with_plan(dev: &mut dyn BlockIo, plan: &FormatPlan) -> Result<(), 
     let root_index_clusters = plan.root_index_clusters;
     let backup_boot_lcn = plan.backup_boot_lcn;
     let mftmirr_bytes: u64 = mftmirr_record_count * mft_record_size as u64;
-    let bitmap_bytes: u64 = cluster_count.div_ceil(8);
+    let bitmap_bytes: u64 = bitmap_len(cluster_count);
     let label = plan.label.as_str();
     let serial = plan.serial;
     let now = nt_time_now();
@@ -833,9 +839,9 @@ pub fn format_with_plan(dev: &mut dyn BlockIo, plan: &FormatPlan) -> Result<(), 
     allocate(sds_primary_lcn, sds_total_clusters)?;
     allocate(mftmirr_lcn, mftmirr_clusters)?;
     allocate(backup_boot_lcn, 1)?;
-    // Trailing bits past `cluster_count` (within the final byte) must be
-    // set so they are never picked by the allocator.
-    used.push((cluster_count, cluster_count.next_multiple_of(8)));
+    // Trailing bits past `cluster_count` must be set so they are never
+    // picked by the allocator.
+    used.push((cluster_count, bitmap_bytes * 8));
     write_bitmap(
         dev,
         bitmap_lcn * cluster_size as u64,

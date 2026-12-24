@@ -1,5 +1,6 @@
 //! A new NTFS volume on a disk that held something else.
 
+use fs_ntfs::attr_io::AttrType;
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
 use ntfs_layer::volume::{Volume, ROOT};
@@ -90,4 +91,21 @@ fn what_cannot_be_done_is_refused_before_the_first_write() {
         assert!(format(log.clone(), size, sector, label).is_err());
     }
     assert!(log.0.lock().unwrap().1.is_empty());
+}
+
+/// Windows keeps the length of the map of used blocks a multiple of 8 bytes and the bits past the
+/// end of the disk set; chkdsk calls anything else an error.
+#[test]
+fn the_map_of_used_blocks_is_as_windows_keeps_it() {
+    for blocks in [16384, 16385, 16384 - 16, 16384 + 7, 16384 + 63] {
+        let (log, size) = (Log::default(), blocks * 4096);
+        format(log.clone(), size, 512, "").unwrap();
+        let mut d = Disk::new(log, size, 512).unwrap();
+        let map = fs_ntfs::read::read_attribute_value(&mut d, 6, AttrType::Data, None).unwrap();
+        assert_eq!(map.len() as u64, blocks.div_ceil(64) * 8, "{blocks} blocks");
+        assert!(
+            (blocks..map.len() as u64 * 8).all(|b| map[b as usize / 8] >> (b % 8) & 1 == 1),
+            "{blocks} blocks"
+        );
+    }
 }
