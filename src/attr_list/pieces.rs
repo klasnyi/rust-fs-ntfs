@@ -6,11 +6,11 @@
 //! The base record is written last and switches the file over. Until then the old file is whole:
 //! a record the disk leads to is not changed, a new one takes its place.
 
-use super::{find_by_id, free_space, reserve_attribute_id, starting_vcn, Found, ListedFile};
+use super::{free_space, reserve_attribute_id, starting_vcn, Found, ListedFile, Segment};
 use crate::attr_io::{self, attr_off, AttrType};
 use crate::block_io::BlockIo;
 use crate::data_runs::DataRun;
-use crate::error::Error;
+use crate::error::{Error, Kind};
 use crate::mft_io::BootParams;
 use crate::record_build::build_nonresident_attribute;
 use crate::write::{self, encode_extent};
@@ -172,11 +172,10 @@ impl ListedFile {
             allocated = want;
         } else if size < old.size && want < have {
             freed = write::split_runs_for_shrink(&old.runs, want.checked_sub(1)).1;
-            self.shorten(io, want)?;
+            self.shorten(want)?;
             allocated = want;
         }
         let first = self.extents(AttrType::Data, "")?.swap_remove(0);
-        let first = self.renew(io, first)?;
         let segment = &mut self.segments[first.segment];
         for (field, value) in [
             (attr_off::NONRES_ALLOCATED_LENGTH, allocated * cluster),
@@ -199,8 +198,6 @@ impl ListedFile {
         io: &mut T,
         new: &[(u64, u64)],
     ) -> Result<(), Error> {
-        let last = self.extents(AttrType::Data, "")?.pop();
-        self.renew(io, last.ok_or(Error::io("a stream without extents"))?)?;
         let extents = self.extents(AttrType::Data, "")?;
         let last = &extents[extents.len() - 1];
         let old = self.extent_runs(last)?;
@@ -209,7 +206,7 @@ impl ListedFile {
         let mut n = fit(&all, place)?;
         if n < all.len() && extents.len() == 1 && last.segment == 0 {
             // The base record needs room for the list now.
-            n = fit(&all, FIRST_EXTENT)?;
+            n = n.min(fit(&all, FIRST_EXTENT)?);
         }
         if n == 0 {
             return Err(Error::no_space(
@@ -245,7 +242,7 @@ impl ListedFile {
     }
 
     /// Leave the first `want` clusters of the stream.
-    fn shorten<T: BlockIo + ?Sized>(&mut self, io: &mut T, want: u64) -> Result<(), Error> {
+    fn shorten(&mut self, want: u64) -> Result<(), Error> {
         loop {
             let mut extents = self.extents(AttrType::Data, "")?;
             let last = extents.pop().ok_or(Error::io("a stream without extents"))?;
@@ -256,7 +253,6 @@ impl ListedFile {
             {
                 return Ok(());
             }
-            let last = self.renew(io, last)?;
             if !extents.is_empty() && runs[0].starting_vcn >= want {
                 self.drop_attribute(&last)?;
                 continue;
@@ -305,49 +301,50 @@ impl ListedFile {
         Ok(())
     }
 
-    /// The same attribute in a record that may change: the base record, one the disk does not
-    /// lead to yet, or a new one that takes over everything the old one holds.
-    fn renew<T: BlockIo + ?Sized>(&mut self, io: &mut T, found: Found) -> Result<Found, Error> {
-        let old = found.segment;
-        if old == 0 || self.segments[old].fresh {
-            return Ok(found);
+    /// Gives a new place to every changed record that the disk leads to, so that the old file is
+    /// whole until the base record is written. `true` when the list has to be settled again.
+    ///
+    /// On a disk with no room for one more record it is changed where it is.
+    pub(super) fn renew_changed<T: BlockIo + ?Sized>(&mut self, io: &mut T) -> Result<bool, Error> {
+        let mut renewed = false;
+        for old in 1..self.segments.len() {
+            let Segment {
+                number,
+                fresh,
+                dirty,
+                ..
+            } = self.segments[old];
+            if fresh
+                || !dirty
+                || self.segments[old].is_empty()
+                || !in_use_on_disk(io, &self.params, number)?
+            {
+                continue;
+            }
+            let new = match self.new_extension(io) {
+                Err(e) if matches!(e.kind(), Kind::NoSpace | Kind::Refused) => return Ok(renewed),
+                new => new?,
+            };
+            let reference = self.segments[new].reference();
+            let first = |record: &[u8]| attr_io::iter_attributes(record).next();
+            while let Some(loc) = first(&self.segments[old].bytes) {
+                let from = &mut self.segments[old].bytes;
+                let attr = from[loc.attr_offset..loc.attr_offset + loc.attr_length].to_vec();
+                write::remove_listed_attribute_at(from, loc.attr_offset, loc.attr_length)?;
+                let to = &mut self.segments[new].bytes;
+                crate::attr_resize::insert_attribute_listed_typed(to, &attr, self.upcase.as_ref())
+                    .map_err(Error::from)?;
+                reserve_attribute_id(to, loc.attribute_id)?;
+            }
+            for e in self
+                .entries
+                .iter_mut()
+                .filter(|e| e.record_number() == number)
+            {
+                e.reference = reference;
+            }
+            renewed = true;
         }
-        let number = self.segments[old].number;
-        if !in_use_on_disk(io, &self.params, number)? {
-            return Ok(found);
-        }
-        let new = self.new_extension(io)?;
-        let reference = self.segments[new].reference();
-        let first = |record: &[u8]| attr_io::iter_attributes(record).next();
-        while let Some(loc) = first(&self.segments[old].bytes) {
-            let attr = self.segments[old].bytes[loc.attr_offset..loc.attr_offset + loc.attr_length]
-                .to_vec();
-            write::remove_listed_attribute_at(
-                &mut self.segments[old].bytes,
-                loc.attr_offset,
-                loc.attr_length,
-            )?;
-            let to = &mut self.segments[new].bytes;
-            crate::attr_resize::insert_attribute_listed_typed(to, &attr, self.upcase.as_ref())
-                .map_err(Error::from)?;
-            reserve_attribute_id(to, loc.attribute_id)?;
-        }
-        self.segments[old].dirty = true;
-        for e in self
-            .entries
-            .iter_mut()
-            .filter(|e| e.record_number() == number)
-        {
-            e.reference = reference;
-        }
-        let loc = find_by_id(
-            &self.segments[new].bytes,
-            found.loc.type_code,
-            found.loc.attribute_id,
-        )
-        .ok_or(Error::io(
-            "an attribute was lost on its way to a new record",
-        ))?;
-        Ok(Found { segment: new, loc })
+        Ok(renewed)
     }
 }

@@ -203,11 +203,6 @@ def s_logbody(w):
     s_tree(w)
 
 
-def s_loghead(w):
-    """The same, and the first pages say that the log is empty."""
-    s_tree(w)
-
-
 def s_photos(w):
     """The disk is nearly full, so the film gets the holes that the deleted photos left."""
     w.put(files('p', [R.randrange(100_000, 500_000) for _ in range(1500)], 'IMG_{:04}.jpg'), 'Фото')
@@ -287,7 +282,7 @@ def names(off, *records):
             print(f'  record {n:X}: links {struct.unpack("<H", q[18:20])[0]}, in use {q[22] & 1}, names {out}')
 
 
-def use_log(off, head):
+def use_log(off):
     """Fills the log of Windows with other data: all of it but the first 16 KB, as a journal of ours would."""
     with open(IMG, 'r+b') as f:
         f.seek(off); b = f.read(512)
@@ -300,8 +295,7 @@ def use_log(off, head):
         length, start = int.from_bytes(m[1:1 + n], 'little'), int.from_bytes(m[1 + n:1 + n + k], 'little')
         assert m[1 + n + k] == 0, 'the log is in several pieces'
         f.seek(off + start * cluster); print('the log:', length * cluster, 'bytes, starts with', f.read(4))
-        f.seek(off + start * cluster)
-        if head: f.write(b'\xff' * 16384)
+        # With these first 16 KB changed Windows does not open the disk (seen 24.12.2026).
         f.seek(off + start * cluster + 16384); f.write(R.randbytes(length * cluster - 16384))
 
 
@@ -329,11 +323,20 @@ def s_cut(w):
     for k in [k for k in w.model if k.startswith('Новое/')]: w.model['Папка/Внутри/' + k[6:]] = w.model.pop(k)
 
 
+def before_cutpieces(w):
+    """Files in many pieces and with more names than one record holds."""
+    w.body = grow(w, ['раз.bin', 'два.bin'], 700)
+    w.links = {f'{"имя подлиннее " * 5}{i} {n}': n for n in w.body for i in range(16)}
+    for k, n in w.links.items(): w('link', '/' + n, '/' + k)
+
+
 def s_cutpieces(w):
-    """The files that are changed were there before and lie in many pieces."""
-    for n, b in w.body.items():
-        change(w, w.body, n)
-        w.model[n] = hashlib.sha256(b).hexdigest()
+    """The files that are changed were there before; some of their names go, some change."""
+    for n in w.body: change(w, w.body, n)
+    names = list(w.links)
+    for k in names[::5]: w('rm', '/' + k); del w.links[k]
+    for k in names[1::5]: w('mv', '/' + k, '/новое ' + k); w.links['новое ' + k] = w.links.pop(k)
+    for k, n in [*w.links.items(), *((n, n) for n in w.body)]: w.model[k] = hashlib.sha256(w.body[n]).hexdigest()
 
 
 def healed(stand, state, off, old, kept):
@@ -374,7 +377,7 @@ def cut(stand, name, every):
     off = new_disk('4096', 96, 400, 20_000)
     w = Work(off)
     if name == 'cutpieces':  # the files in pieces are on the disk before the work starts
-        w.body = grow(w, ['раз.bin', 'два.bin'], 700)
+        before_cutpieces(w)
         assert not w.run(stand), 'files in pieces were refused'
         w.lines = []
         whole = {n: bytes(b) for n, b in w.body.items()}
@@ -410,7 +413,7 @@ def cut(stand, name, every):
         again = run('chkdsk', v, '/f', '/x')
         now = tree(v + '\\')
         got = set(now.values())
-        strange = [k for k, h in now.items() if h not in known and k not in kept]
+        strange = [k for k, h in now.items() if h not in known and k not in kept and not k.endswith(tuple(kept) or '/')]
         garbage += bool(strange)
         gone = [k for k, h in old.items() if h not in got]
         for k, b in kept.items():
@@ -445,7 +448,7 @@ def main(stand, name, cluster='4096'):
     refused, m = w.run(stand), w.model
     if name == 'short': names(off, 0x27, 0x3B, 0x50)
     if name == 'damage': break_disk(off)
-    if name.startswith('log'): use_log(off, name == 'loghead')
+    if name == 'logbody': use_log(off)
 
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)

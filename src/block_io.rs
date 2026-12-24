@@ -53,6 +53,10 @@ pub trait BlockIo {
     fn can_sync(&self) -> bool {
         true
     }
+    /// Whether writes wait in memory, so that [`BlockIo::read_on_disk`] may show something else.
+    fn holds_back(&self) -> bool {
+        false
+    }
     /// What the disk itself holds. It differs from [`BlockIo::read_exact_at`] only where writes
     /// wait in memory; what the disk does not lead to yet can be changed where it is.
     fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
@@ -102,6 +106,9 @@ impl<T: BlockIo + ?Sized> BlockIo for &mut T {
     }
     fn can_sync(&self) -> bool {
         (**self).can_sync()
+    }
+    fn holds_back(&self) -> bool {
+        (**self).holds_back()
     }
     fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         (**self).read_on_disk(offset, buf)

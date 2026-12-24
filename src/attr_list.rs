@@ -1007,15 +1007,9 @@ impl ListedFile {
     /// marked in `$MFT:$Bitmap` now so the next one is another, and given
     /// back if the change is abandoned.
     fn new_extension<T: BlockIo + ?Sized>(&mut self, io: &mut T) -> Result<usize, Error> {
-        let mut from = self.segments[0].number + EXTENSION_HINT_STEP;
-        let (bitmap, number) = loop {
-            let found = crate::mft_bitmap::find_or_grow_free_record_io(io, from)?;
-            // One given back only in memory costs a flush, so it is taken when there is no other.
-            if found.1 < from || !pieces::in_use_on_disk(io, &self.params, found.1)? {
-                break found;
-            }
-            from = found.1 + 1;
-        };
+        let base = self.segments[0].number;
+        let (bitmap, number) =
+            crate::mft_bitmap::find_or_grow_free_record_io(io, base + EXTENSION_HINT_STEP)?;
         crate::mft_bitmap::allocate_io(io, &bitmap, number)?;
         self.new_records.push(number);
         let sequence = mft_io::next_sequence_for_allocation_io(io, &self.params, number)?;
@@ -1352,9 +1346,11 @@ impl ListedFile {
     /// touched, in the order the module documents. Anything refused before
     /// the first write gives back what the change allocated.
     pub(crate) fn commit<T: BlockIo + ?Sized>(mut self, io: &mut T) -> Result<(), Error> {
-        if let Err(e) = self.settle_list(io) {
-            return Err(self.abandon(io, e));
-        }
+        // The list may move attributes to records that then have to be renewed too.
+        while match self.settle_list(io).and_then(|()| self.renew_changed(io)) {
+            Ok(again) => again,
+            Err(e) => return Err(self.abandon(io, e)),
+        } {}
         // An extension record left empty is freed rather than written; a
         // fresh one never was in use.
         let emptied: Vec<u64> = self.segments[1..]

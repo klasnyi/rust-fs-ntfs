@@ -21,7 +21,7 @@
 //! heuristics — first-fit linear scan. Good enough for W2.
 
 use crate::attr_io::{self, AttrType};
-use crate::block_io::{BlockIo, PathIo};
+use crate::block_io::{BlockIo, OnDisk, PathIo};
 use crate::data_runs::{self, DataRun};
 use crate::error::Error;
 use crate::mft_io::{read_mft_record_io, BootParams};
@@ -267,6 +267,26 @@ pub fn find_free_run_io<T: BlockIo + ?Sized>(
     n_clusters: u64,
     hint_lcn: u64,
 ) -> Result<Option<u64>, Error> {
+    // What was given back only in memory costs a flush, so it comes second.
+    if io.holds_back() {
+        let mut settled = OnDisk {
+            io: &mut *io,
+            and_waiting: true,
+        };
+        let found = scan_free_run_io(&mut settled, bm, n_clusters, hint_lcn)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    scan_free_run_io(io, bm, n_clusters, hint_lcn)
+}
+
+fn scan_free_run_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    bm: &BitmapLocation,
+    n_clusters: u64,
+    hint_lcn: u64,
+) -> Result<Option<u64>, Error> {
     if n_clusters == 0 {
         return Err(Error::io("n_clusters = 0"));
     }
@@ -329,6 +349,26 @@ pub fn find_free_run_io<T: BlockIo + ?Sized>(
 /// takes (#798). The last run is cut to what is still needed. `None` when
 /// the volume has fewer free clusters than that.
 pub fn find_free_runs_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    bm: &BitmapLocation,
+    n_clusters: u64,
+    hint_lcn: u64,
+) -> Result<Option<Vec<(u64, u64)>>, Error> {
+    // What was given back only in memory costs a flush, so it comes second.
+    if io.holds_back() {
+        let mut settled = OnDisk {
+            io: &mut *io,
+            and_waiting: true,
+        };
+        let found = scan_free_runs_io(&mut settled, bm, n_clusters, hint_lcn)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    scan_free_runs_io(io, bm, n_clusters, hint_lcn)
+}
+
+fn scan_free_runs_io<T: BlockIo + ?Sized>(
     io: &mut T,
     bm: &BitmapLocation,
     n_clusters: u64,

@@ -44,6 +44,7 @@ fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
         bitmaps,
         clusters: places(&clusters.runs),
         cluster,
+        table: clusters.params.mft_lcn * cluster,
     })
 }
 
@@ -94,17 +95,20 @@ impl<R: Raw> Volume<R> {
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
         let mut journal = journal(&mut disk)?;
-        // A mark that cannot be read was being written when the power went off.
-        if let (Some(j), true) = (&mut journal, fsck::is_dirty_io(&mut disk).unwrap_or(true)) {
-            if let Some(changes) = j.last(&mut disk.raw)? {
-                // Read only, they stay in memory and the disk is left as it is.
-                disk.take_up(changes);
-                if writable {
-                    disk.commit()?;
-                    fsck::clear_dirty_io(&mut disk)?;
-                    disk.commit()?;
-                    j.erase(&mut disk.raw)?;
-                }
+        let last = match &mut journal {
+            Some(j) => j.last(&mut disk.raw)?,
+            None => None,
+        };
+        if let Some(changes) = last {
+            // Read only, they stay in memory and the disk is left as it is.
+            disk.take_up(changes);
+            if writable {
+                disk.commit()?;
+                disk.journal = journal.take();
+                fsck::clear_dirty_io(&mut disk)?;
+                disk.commit()?;
+                journal = disk.journal.take();
+                journal.iter_mut().try_for_each(|j| j.erase(&mut disk.raw))?;
             }
         }
         disk.journal = journal;
@@ -139,10 +143,7 @@ impl<R: Raw> Volume<R> {
             // Whatever comes next, a new change has to mark the volume again.
             self.marked = false;
             fsck::clear_dirty_io(&mut self.disk)?;
-            let journal = self.disk.journal.take();
-            let done = self.sync();
-            self.disk.journal = journal;
-            done?;
+            self.sync()?;
             self.forget_journal()?;
         }
         Ok(())
@@ -314,6 +315,7 @@ impl<R: Raw> Volume<R> {
 
     /// A file that lost one of its names is known by another one, if it has any.
     fn remember(&mut self, mut id: Id) -> Result<()> {
+        let mut new = Vec::new();
         while id != ROOT && !self.items.contains_key(&id) {
             let record = match self.record(id) {
                 Err(e) if e.kind() == Kind::NotFound => return Ok(()),
@@ -328,6 +330,12 @@ impl<R: Raw> Volume<R> {
                 _ => n.parent_reference,
             };
             self.items.insert(id, (up, n.name));
+            new.push(id);
+            if new.contains(&up) {
+                // Folders inside each other, on a broken disk: no path leads there.
+                new.iter().for_each(|id| self.forget(*id));
+                return Ok(());
+            }
             id = up;
         }
         Ok(())
@@ -339,8 +347,11 @@ impl<R: Raw> Volume<R> {
         match self.change(&op) {
             Err(e) if e.to_string().contains("exceeds record capacity") => {
                 let record = self.find_path(path)? & 0xffff_ffff_ffff;
-                let content =
-                    read::read_attribute_value(&mut self.disk, record, AttrType::Data, None).map_err(|_| e)?;
+                let (_, bytes) = mft_io::read_mft_record_io(&mut self.disk, record)?;
+                if attr_io::find_attribute(&bytes, AttrType::Data, None).is_none_or(|a| !a.is_resident) {
+                    return Err(e);
+                }
+                let content = read::read_attribute_value(&mut self.disk, record, AttrType::Data, None)?;
                 self.change(|d| {
                     write::promote_resident_data_to_nonresident_io(d, path, &content)?;
                     op(d)

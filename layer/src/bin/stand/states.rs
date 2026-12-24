@@ -62,7 +62,7 @@ impl Raw for Again<'_> {
 }
 
 /// What is wrong with the disk once the program has opened it for writing and closed it again.
-fn reopened(cut: Cut, before: &BTreeMap<String, u64>, untouched: &HashMap<&str, u64>, look: bool) -> Res<()> {
+fn reopened(cut: Cut, before: &BTreeMap<String, u64>, untouched: &HashMap<u64, u64>, look: bool) -> Res<()> {
     let size = cut.size;
     let disk = |raw| Disk::new(raw, size, SECTOR as u32);
     let mut v = Volume::open(disk(Again(cut))?, true).map_err(|e| format!("not opened: {e}"))?;
@@ -125,13 +125,13 @@ fn put_sectors(to: &mut HashMap<u64, Vec<u8>>, (at, data): &Write1, tear: u64, m
     }
 }
 
-/// Every file with a checksum of its content, read by the engine; of the files in `parts` only so
-/// many first bytes.
+/// Every file with a checksum of its content, read by the engine; of the records in `parts` only so
+/// many first bytes, under whatever name.
 fn files<T: BlockIo>(
     io: &mut T,
     id: u64,
     path: &str,
-    parts: &HashMap<&str, u64>,
+    parts: &HashMap<u64, u64>,
     out: &mut BTreeMap<String, u64>,
 ) -> Res<()> {
     use fs_ntfs::{attr_io::AttrType, read};
@@ -147,7 +147,7 @@ fn files<T: BlockIo>(
         let size = read::read_stat(io, e.record_number)
             .map_err(|x| format!("{p}: {x}"))?
             .size
-            .min(parts.get(p.as_str()).copied().unwrap_or(u64::MAX));
+            .min(parts.get(&e.record_number).copied().unwrap_or(u64::MAX));
         let mut h = std::hash::DefaultHasher::new();
         let mut at = 0;
         while at < size {
@@ -177,7 +177,11 @@ fn unnamed(all: &[F]) -> Vec<u64> {
     };
     all.iter()
         .filter_map(|f| match f {
-            F::BadAttributeList { reason, .. } if reason.contains("which no $ATTRIBUTE_LIST entry") => number(reason),
+            F::BadAttributeList { reason, .. }
+                if reason.contains("which no $ATTRIBUTE_LIST entry") || reason.contains("has no readable base") =>
+            {
+                number(reason)
+            }
             _ => None,
         })
         .collect()
@@ -233,28 +237,26 @@ pub fn states(
         .flat_map(|a| a[1..].to_vec())
         .filter(|p| p.starts_with('/'))
         .collect();
-    let mut untouched = HashMap::<&str, u64>::new();
+    let empty = HashMap::new();
+    let mut first = Cut {
+        file: &raw.file,
+        offset,
+        size,
+        kept: &empty,
+        last: HashMap::new(),
+    };
+    let mut untouched = HashMap::<u64, u64>::new();
     for a in script.lines().map(|l| l.split('\t').collect::<Vec<_>>()) {
         if let ["patch", p, at, _] | ["cut", p, at] = a[..] {
             let at: u64 = at.parse().map_err(|e| format!("{at}: {e}"))?;
-            untouched.entry(p).and_modify(|n| *n = at.min(*n)).or_insert(at);
+            // A file the script makes itself is not there yet.
+            if let Ok(record) = fs_ntfs::read::resolve_path(&mut first, p) {
+                untouched.entry(record).and_modify(|n| *n = at.min(*n)).or_insert(at);
+            }
         }
     }
-    let empty = HashMap::new();
     let mut before = BTreeMap::new();
-    files(
-        &mut Cut {
-            file: &raw.file,
-            offset,
-            size,
-            kept: &empty,
-            last: HashMap::new(),
-        },
-        ROOT,
-        "",
-        &untouched,
-        &mut before,
-    )?;
+    files(&mut first, ROOT, "", &untouched, &mut before)?;
     before.retain(|k, _| {
         !touched
             .iter()

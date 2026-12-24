@@ -227,3 +227,14 @@ fn a_file_that_looks_like_a_record_is_content() {
     v.sync().unwrap();
     assert_eq!(text(&mut v, "похож"), content);
 }
+
+/// Only the long half of a pair is tied to its short name: another link moves freely.
+#[test]
+fn another_link_of_a_pair_moves_to_another_folder() {
+    let mut v = volume();
+    pair(&mut v);
+    v.link(DIR, LONG, DIR, OTHER).unwrap();
+    let folder = v.create(ROOT, "другая", true).unwrap();
+    v.rename(DIR, OTHER, folder, OTHER, false).unwrap();
+    assert_eq!(names(&mut v, LONG).len(), 3);
+}

@@ -726,7 +726,10 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     let written = match resident_data_value_io(io, rec)? {
         Some(mut value) => {
             let old = value.clone();
-            let far = offset > old.len() as u64 && end > LARGEST_RECORD;
+            let (_, record) = read_mft_record_io(io, rec)?;
+            let far = offset > old.len() as u64
+                && end > LARGEST_RECORD
+                && holds_nonresident_data(&record);
             let whole = if far {
                 Err(Error::no_space("a gap is not written out"))
             } else {
@@ -1048,30 +1051,34 @@ fn zero_fill_range_io<T: BlockIo + ?Sized>(
         return Ok(());
     }
     let cluster_size = params.cluster_size;
-    let zeros = vec![0u8; cluster_size as usize];
-    for vcn in (from / cluster_size)..=((to - 1) / cluster_size) {
-        let Some(run) = find_run_for_vcn(runs, vcn) else {
-            continue; // hole, or past the mapped runs: already zeros
-        };
+    let zeros = vec![0u8; 1 << 20];
+    for run in &runs[first_run_past(runs, from / cluster_size)..] {
+        let run_byte = run.starting_vcn * cluster_size;
+        if run_byte >= to {
+            break;
+        }
         let Some(lcn) = run.lcn else {
             continue; // sparse hole: already zeros
         };
-        let cluster_byte = vcn * cluster_size;
-        let start = from.max(cluster_byte);
-        let stop = to.min(cluster_byte + cluster_size);
-        let len = stop - start;
-        // Checked and bounded by the volume and the device; see
-        // `mft_io::cluster_span`.
-        let disk_offset = crate::mft_io::cluster_span(
-            params,
-            lcn,
-            vcn - run.starting_vcn,
-            start - cluster_byte,
-            len,
-            io.size(),
-        )?;
-        io.write_all_at(disk_offset, &zeros[..len as usize])
-            .map_err(|e| format!("zero-fill: {e}"))?;
+        let mut start = from.max(run_byte);
+        let stop = to.min(run_byte + run.length * cluster_size);
+        while start < stop {
+            let len = (stop - start).min(zeros.len() as u64);
+            let vcn = start / cluster_size;
+            // Checked and bounded by the volume and the device; see
+            // `mft_io::cluster_span`.
+            let disk_offset = crate::mft_io::cluster_span(
+                params,
+                lcn,
+                vcn - run.starting_vcn,
+                start - vcn * cluster_size,
+                len,
+                io.size(),
+            )?;
+            io.write_all_at(disk_offset, &zeros[..len as usize])
+                .map_err(|e| format!("zero-fill: {e}"))?;
+            start += len;
+        }
     }
     Ok(())
 }
@@ -1123,9 +1130,14 @@ fn refuse_transformed_data(
     Ok(())
 }
 
+/// The index of the first run that ends past `vcn`; runs go in VCN order.
+fn first_run_past(runs: &[DataRun], vcn: u64) -> usize {
+    runs.partition_point(|r| r.starting_vcn.saturating_add(r.length) <= vcn)
+}
+
 fn find_run_for_vcn(runs: &[DataRun], vcn: u64) -> Option<&DataRun> {
-    runs.iter()
-        .find(|r| vcn >= r.starting_vcn && vcn < r.starting_vcn + r.length)
+    runs.get(first_run_past(runs, vcn))
+        .filter(|r| r.starting_vcn <= vcn)
 }
 
 /// How many bytes can be written at `file_offset` before the write
@@ -1552,8 +1564,10 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
         .unwrap_or(0);
     let need_clusters = (new_last_vcn + 1).saturating_sub(current_last_vcn);
     if need_clusters == 0 {
-        // Partial-cluster grow — no new clusters, just extend lengths.
-        return apply_grow_lengths_io(io, record_number, new_size, new_allocated);
+        // Partial-cluster grow — no new clusters, just extend lengths. The
+        // file may hold more clusters than its size asks for.
+        let allocated = current_last_vcn * cluster_size;
+        return apply_grow_lengths_io(io, record_number, new_size, allocated);
     }
 
     let bm = bitmap::locate_bitmap_io(io)?;
@@ -2631,20 +2645,10 @@ pub(crate) fn take_clusters_io<T: BlockIo + ?Sized>(
     n: u64,
     hint: u64,
 ) -> Result<Vec<(u64, u64)>, Error> {
-    // What was given back only in memory costs a flush, so it comes second.
-    let mut settled = crate::block_io::OnDisk {
-        io: &mut *io,
-        and_waiting: true,
-    };
-    let runs = if let Some(lcn) = bitmap::find_free_run_io(&mut settled, bm, n, hint)? {
-        vec![(lcn, n)]
-    } else if let Some(lcn) = bitmap::find_free_run_io(settled.io, bm, n, hint)? {
-        vec![(lcn, n)]
-    } else if let Some(runs) = bitmap::find_free_runs_io(&mut settled, bm, n, hint)? {
-        runs
-    } else {
-        bitmap::find_free_runs_io(io, bm, n, hint)?
-            .ok_or_else(|| Error::no_space(format!("no {n} free clusters")))?
+    let runs = match bitmap::find_free_run_io(io, bm, n, hint)? {
+        Some(lcn) => vec![(lcn, n)],
+        None => bitmap::find_free_runs_io(io, bm, n, hint)?
+            .ok_or_else(|| Error::no_space(format!("no {n} free clusters")))?,
     };
     for (i, &(lcn, count)) in runs.iter().enumerate() {
         // `$Bitmap` may describe a last, partial cluster that nothing can read or write (#223).
@@ -9667,7 +9671,8 @@ pub fn move_to_io<T: BlockIo + ?Sized>(
     let namespace =
         file_name_namespace_io(io, file_rec, &file_record_bytes, old_parent, &old_basename)?;
     if namespace == Some(DOS_NAMESPACE)
-        || has_dos_name_io(io, file_rec, &file_record_bytes, old_parent)?
+        || namespace == Some(WIN32_NAMESPACE)
+            && has_dos_name_io(io, file_rec, &file_record_bytes, old_parent)?
     {
         return Err(Error::refused(format!(
             "move: '{old_path}' has a separate DOS 8.3 name, and a name with one is not yet \
@@ -10174,7 +10179,15 @@ fn rename_file_name_io<T: BlockIo + ?Sized>(
 ) -> Result<(), Error> {
     let (_, record) = read_mft_record_io(io, file_rec)?;
     if attr_io::find_attribute(&record, AttrType::AttributeList, None).is_none() {
-        return update_mft_record_io(io, file_rec, rename);
+        let done = update_mft_record_io(io, file_rec, &rename);
+        // A file in many pieces has no room for a longer name in its record.
+        let data = attr_io::find_attribute(&record, AttrType::Data, None);
+        match done {
+            Err(e)
+                if e.contains("exceeds record capacity")
+                    && data.is_some_and(|a| !a.is_resident) => {}
+            done => return done,
+        }
     }
     let mut listed = crate::attr_list::ListedFile::open(io, file_rec)?;
     if let Err(e) = listed.rename_file_name(io, parent_rec, old, rename, moved) {

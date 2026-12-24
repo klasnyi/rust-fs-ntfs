@@ -21,7 +21,7 @@
 //! [Master File Table notes]: https://learn.microsoft.com/en-us/windows/win32/devnotes/master-file-table
 
 use crate::attr_io::{self, AttrType};
-use crate::block_io::{BlockIo, PathIo};
+use crate::block_io::{BlockIo, OnDisk, PathIo};
 use crate::data_runs::{self, DataRun};
 use crate::error::Error;
 use crate::mft_io::{read_mft_record_io, update_mft_record_io, BootParams};
@@ -266,6 +266,26 @@ pub fn find_free_record_io<T: BlockIo + ?Sized>(
 /// [`find_free_record_io`] over records from `floor` up: the wrap goes
 /// round to `floor`, not to 0.
 fn find_free_record_from_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    bm: &MftBitmap,
+    hint: u64,
+    floor: u64,
+) -> Result<Option<u64>, Error> {
+    // One given back only in memory costs a flush, so it comes second.
+    if io.holds_back() {
+        let mut settled = OnDisk {
+            io: &mut *io,
+            and_waiting: true,
+        };
+        let found = scan_free_record_from_io(&mut settled, bm, hint, floor)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    scan_free_record_from_io(io, bm, hint, floor)
+}
+
+fn scan_free_record_from_io<T: BlockIo + ?Sized>(
     io: &mut T,
     bm: &MftBitmap,
     hint: u64,

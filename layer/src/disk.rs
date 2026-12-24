@@ -52,6 +52,8 @@ pub struct Map {
     /// Those of them, in order, that have a bit for every cluster, and the size of a cluster.
     pub clusters: Vec<(u64, u64)>,
     pub cluster: u64,
+    /// The record of the file table itself.
+    pub table: u64,
 }
 
 /// The step at which a sector goes to the disk.
@@ -401,7 +403,8 @@ impl<R: Raw> Disk<R> {
         self.read_on_disk(offset, &mut now)?;
         Ok(if !now.starts_with(b"FILE") || now[0x16] & 1 == 0 {
             Step::New
-        } else if buf[0x20..0x26] != [0; 6] {
+        } else if buf[0x20..0x26] != [0; 6] || offset == self.map.table {
+            // The table tells where its own new part is, and records there may continue others.
             Step::Extension
         } else if buf[0x16] & 2 != 0 {
             Step::Folder
@@ -559,6 +562,10 @@ impl<R: Raw> BlockIo for Disk<R> {
         self.size
     }
 
+    fn holds_back(&self) -> bool {
+        true
+    }
+
     fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         self.check(offset, buf.len())?;
         let s = self.sector as u64;
@@ -654,15 +661,16 @@ mod tests {
     #[test]
     fn steps_go_in_order() {
         let mut d = disk();
-        for at in [20, 22, 24, 28] {
+        for at in [20, 22, 24, 26, 28] {
             d.write_all_at(at * 4096, &record(4096, true, at == 28)).unwrap();
         }
+        d.map.table = 26 * 4096;
         d.write_all_at(30 * 4096, &index()).unwrap();
         d.write_all_at(10 * 4096, &[0b0011]).unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["10+1", "|", "20+1", "22+1", "24+1", "28+1", "30+1", "|"],
+            ["10+1", "|", "20+1", "22+1", "24+1", "26+1", "28+1", "30+1", "|"],
             "new things go first"
         );
         d.raw.1.clear();
@@ -675,12 +683,17 @@ mod tests {
         let mut more = record(4096, true, false);
         more[0x20] = 7;
         d.write_all_at(22 * 4096, &more).unwrap();
+        // The table tells where its new part is before a file goes on there.
+        d.write_all_at(26 * 4096, &record(4096, true, false)).unwrap();
         d.write_all_at(40 * 4096, &[5; 100]).unwrap();
         d.write_all_at(41 * 4096, b"INDX is how this text begins").unwrap();
         d.commit().unwrap();
         assert_eq!(
             d.raw.1,
-            ["40+2", "|", "10+1", "|", "22+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "24+1", "|", "10+1", "|"]
+            [
+                "40+2", "|", "10+1", "|", "22+1", "26+1", "|", "20+1", "|", "30+1", "|", "28+1", "|", "24+1", "|",
+                "10+1", "|"
+            ]
         );
         assert_eq!(d.raw.0[10 * 4096], 0b0110);
     }
