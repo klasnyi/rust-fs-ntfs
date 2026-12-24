@@ -46,9 +46,11 @@ pub(crate) fn resize_io<T: BlockIo + ?Sized>(
     if size == old.size {
         return Ok(Some(old));
     }
-    let done = file
-        .resize(io, &old, size)
-        .and_then(|freed| Ok((freed, file.pieces()?)));
+    let done = file.resize(io, &old, size).and_then(|freed| {
+        // Before the caller is told which record keeps the sizes: it may get a new number.
+        file.renew_changed(io)?;
+        Ok((freed, file.pieces()?))
+    });
     match done {
         Ok((freed, now)) => {
             file.commit(io)?;

@@ -258,8 +258,11 @@ fn unlinking_a_name_in_an_extension_record_takes_it_from_there() {
     write::unlink_io(&mut io, "/h").expect("unlink /h");
     <PathIo as BlockIo>::sync(&mut io).expect("sync");
     let (_, ext_record) = mft_io::read_mft_record_io(&mut io, ext).expect("read the extension");
+    // A changed record gives its place to a new one, and the old one is free with what it held.
     assert!(
-        !attr_io::iter_attributes(&ext_record).any(|l| l.type_code == AttrType::FileName as u32),
+        mft_io::record_flags(&ext_record) & mft_io::MFT_FLAG_IN_USE == 0
+            || !attr_io::iter_attributes(&ext_record)
+                .any(|l| l.type_code == AttrType::FileName as u32),
         "the extension record still holds a $FILE_NAME"
     );
     drop(io);
