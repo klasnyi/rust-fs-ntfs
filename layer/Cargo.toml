@@ -1,0 +1,20 @@
+[package]
+name = "ntfs-layer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "What the Finder module and the app ask of the NTFS engine: one open volume, items by number, one lock"
+
+[lib]
+name = "ntfs_layer"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+rust-fs-ntfs = { path = ".." }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1

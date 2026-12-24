@@ -22,12 +22,12 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: windows-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-      - run: cargo build --release --features cli --locked --bin rust-fs-ntfs
+          key: windows-${{ hashFiles('layer/Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo build --release --locked --manifest-path layer/Cargo.toml --target-dir target
       - uses: actions/upload-artifact@v4
         with:
           name: engine
-          path: target/release/rust-fs-ntfs.exe
+          path: target/release/stand.exe
           retention-days: 7
   judge:
     needs: build
@@ -45,6 +45,8 @@ jobs:
           - { scenario: folder, cluster: 4096 }
           - { scenario: many, cluster: 4096 }
           - { scenario: photos, cluster: 4096 }
+          - { scenario: cut, cluster: 4096 }
+          - { scenario: cut512, cluster: 4096 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,4 +54,4 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: engine
-      - run: python judge/judge.py rust-fs-ntfs.exe ${{ matrix.scenario }} ${{ matrix.cluster }}
+      - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }}

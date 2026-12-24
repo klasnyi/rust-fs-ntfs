@@ -3,11 +3,11 @@
 Windows makes the disk and puts files on it, the engine changes it, then two judges that
 are not us look at the result: chkdsk, and every file's SHA-256 read by Windows' own driver.
 
-Elevated Windows only:  python judge.py <rust-fs-ntfs.exe> <scenario> [cluster size]
+Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size]
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
 something. 2: damage. The last line says which.
 """
-import hashlib, os, random, shutil, struct, subprocess as sp, sys, time
+import hashlib, os, random, shutil, struct, subprocess as sp, sys
 
 W = os.path.join(os.environ.get('RUNNER_TEMP', 'C:\\'), 'judge')
 IMG, SRC = os.path.join(W, 'disk.vhd'), os.path.join(W, 'src')
@@ -39,8 +39,11 @@ def detach():
 
 
 def digest(p):
-    with open(p, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+    try:
+        with open(p, 'rb') as f:
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+    except OSError as x:
+        return f'not readable: {x}'
 
 
 def tree(root):
@@ -77,121 +80,172 @@ def new_disk(cluster, mb):
     return struct.unpack('<I', mbr[454:458])[0] * 512
 
 
-class Engine:
-    def __init__(self, exe, offset):
-        self.exe, self.off, self.refused, self.time = exe, str(offset), [], 0.0
+class Work:
+    """What to do with the disk, done in one go through the layer, as Finder will."""
 
-    def __call__(self, cmd, *a, data=None):
-        t = time.time()
-        r = sp.run([self.exe, 'fs', '--offset', self.off, IMG, cmd, *a], input=data, capture_output=True)
-        self.time += time.time() - t
-        if r.returncode:
-            self.refused.append(f"{cmd} {a[-1]}: {r.stderr.decode('utf-8', 'replace').strip()[-300:]}")
-        return r.returncode == 0
+    def __init__(self, off):
+        self.off, self.lines, self.model = off, [], want(os.path.join(SRC, 'win'), 'Windows')
 
-    def put(self, src, dst):
-        """Copy a folder; what the engine did not take is a refusal, not damage."""
-        self('import', '--recursive', src, dst)
+    def __call__(self, *line):
+        self.lines.append('\t'.join(line))
+
+    def put(self, d, dst):
+        self('tree', d, '/' + dst)
+        self.model |= want(d, dst)
+
+    def mv(self, a, b):
+        self('mv', '/' + a, '/' + b)
+        self.model[b] = self.model.pop(a)
+
+    def rm(self, a):
+        self('rm', '/' + a)
+        self.model.pop(a)
+
+    def run(self, stand, *more):
+        p = os.path.join(W, 'script.txt')
+        open(p, 'w', encoding='utf-8').write('\n'.join(self.lines))
+        r = run(stand, 'run', IMG, str(self.off), p, '--sync', 'none', *more)
+        assert r.returncode in (0, 1), r.stderr
+        refused = r.stderr.splitlines()
+        print('the engine:', r.stdout.strip())
+        for x in refused[:4]: print('  ' + x[:300])
+        return len(refused)
 
 
-# Every scenario changes the disk and returns the files that must be on it.
+# Every scenario says what to do; the work itself keeps the files that must be there afterwards.
 def want(d, dst):
     return {f'{dst}/{k}': v for k, v in tree(d).items()}
 
 
-def s_tree(e, m):
+def s_tree(w):
     d = files('t', [R.choice([0, 1, 700, 4096, 70_000, 900_000]) for _ in range(150)], 'Файл Ёж № {:03}.dat')
-    files('t/глубже/ещё глубже', [R.randrange(3_000_000) for _ in range(40)], '日本 ' + 'д' * 150 + ' {:03}')
-    e.put(d, '/Дерево')
-    m |= want(d, 'Дерево')
+    files('t/глубже/ещё глубже', [R.randrange(3_000_000) for _ in range(40)], '日本 ' + 'д' * 110 + ' {:03}')
+    w.put(d, 'Дерево')
 
 
-def s_ops(e, m):
-    s_tree(e, m)
-    names = sorted(k for k in m if k.startswith('Windows/'))
-    for k in names[:20]:
-        n = k.replace('Из Windows', 'Новое имя')
-        if e('mv', '/' + k, '/' + n): m[n] = m.pop(k)
-    for k in names[20:40]:
-        if e('rm', '/' + k): m.pop(k)
-    e('mkdir', '-p', '/Новая/внутри')
-    if e('mv', '/' + names[40], '/Новая/внутри/перенесён.bin'): m['Новая/внутри/перенесён.bin'] = m.pop(names[40])
-    if e('mv', '/Новая/внутри', '/Папка'): m['Папка/перенесён.bin'] = m.pop('Новая/внутри/перенесён.bin')
-    big, bit = bytearray(R.randbytes(5_000_000)), R.randbytes(12_345)
-    e('write', '/правка.bin', data=bytes(big))
-    e('write', '--at', '1234567', '/правка.bin', data=bit); big[1234567:1234567 + len(bit)] = bit
-    e('write', '--at', '6000000', '/правка.bin', data=bit); big += bytes(1_000_000) + bit
-    e('truncate', '/правка.bin', '3000001')
-    m['правка.bin'] = hashlib.sha256(big[:3_000_001]).hexdigest()
+def s_ops(w):
+    s_tree(w)
+    names = sorted(k for k in w.model if k.startswith('Windows/'))
+    for k in names[:20]: w.mv(k, k.replace('Из Windows', 'Новое имя'))
+    for k in names[20:40]: w.rm(k)
+    w('mkdir', '/Новая')
+    w('mkdir', '/Новая/внутри')
+    w.mv(names[40], 'Новая/внутри/перенесён.bin')
+    w('mv', '/Новая/внутри', '/Папка')
+    w.model['Папка/перенесён.bin'] = w.model.pop('Новая/внутри/перенесён.bin')
+    d = files('e', [5_000_000, 12_345], '{}')
+    big, bit = (bytearray(open(os.path.join(d, x), 'rb').read()) for x in '01')
+    w('put', os.path.join(d, '0'), '/правка.bin')
+    w('patch', '/правка.bin', '1234567', os.path.join(d, '1')); big[1234567:1234567 + len(bit)] = bit
+    w('patch', '/правка.bin', '6000000', os.path.join(d, '1')); big += bytes(1_000_000) + bit
+    w('cut', '/правка.bin', '3000001')
+    w.model['правка.bin'] = hashlib.sha256(big[:3_000_001]).hexdigest()
 
 
-def s_folder(e, m):
-    d = files('f', [i % 300 * 11 for i in range(10_000)], 'Документ {:05}.txt')
-    e.put(d, '/Много')
-    m |= want(d, 'Много')
+def s_folder(w):
+    w.put(files('f', [i % 300 * 11 for i in range(10_000)], 'Документ {:05}.txt'), 'Много')
 
 
-def s_many(e, m):
-    for q in range(80): d = files(f'm/п{q:02}', [40] * 250, 'ф{:04}.txt')
-    d = os.path.dirname(d)
-    e.put(d, '/Тысячи')
-    m |= want(d, 'Тысячи')
+def s_many(w):
+    for q in range(160): d = files(f'm/п{q:03}', [40] * 250, 'ф{:04}.txt')
+    w.put(os.path.dirname(d), 'Тысячи')
 
 
-def s_photos(e, m):
-    d = files('p', [R.randrange(100_000, 500_000) for _ in range(1500)], 'IMG_{:04}.jpg')
-    e.put(d, '/Фото')
-    m |= want(d, 'Фото')
-    for i in range(0, 1500, 3):
-        if e('rm', f'/Фото/IMG_{i:04}.jpg'): m.pop(f'Фото/IMG_{i:04}.jpg')
-    f = files('film', [163_000_000], 'фильм.mkv')
-    e('import', os.path.join(f, 'фильм.mkv'), '/фильм.mkv')
-    m['фильм.mkv'] = digest(os.path.join(f, 'фильм.mkv'))
+def s_photos(w):
+    """The disk is nearly full, so the film gets the holes that the deleted photos left."""
+    w.put(files('p', [R.randrange(100_000, 500_000) for _ in range(1500)], 'IMG_{:04}.jpg'), 'Фото')
+    for i in range(0, 1500, 3): w.rm(f'Фото/IMG_{i:04}.jpg')
+    w.put(files('film', [150_000_000], 'фильм.mkv'), 'Кино')
 
 
-def s_damage(e, m):
+def s_damage(w):
     """Calibration: chkdsk must complain about a disk that is broken on purpose."""
-    s_tree(e, m)
+    s_tree(w)
+
+
+def break_disk(off):
     with open(IMG, 'r+b') as f:
-        f.seek(int(e.off)); b = f.read(512)
+        f.seek(off); b = f.read(512)
         cluster = struct.unpack('<H', b[11:13])[0] * b[13]
-        f.seek(int(e.off) + struct.unpack('<Q', b[48:56])[0] * cluster + 70 * 1024)
+        f.seek(off + struct.unpack('<Q', b[48:56])[0] * cluster + 70 * 1024)
         f.write(bytes(4096))
 
 
-MB = {'photos': 700}
+def cut(stand, name):
+    """The power goes off in the middle of the work and the disk goes straight to Windows:
+    chkdsk must repair it, and every file that was there before must still be somewhere on it.
+    'cut' tears writes by 4096 bytes, as disks do; 'cut512' by single sectors, the worst case."""
+    off = new_disk('4096', 96)
+    w, old = Work(off), tree(os.path.join(SRC, 'win'))
+    w.put(files('new', [R.choice([0, 300, 5000, 60_000, 400_000]) for _ in range(40)], 'новый {:03}.bin'), 'Новое')
+    w('mkdir', '/Папка')
+    names = sorted(k for k in w.model if k.startswith('Windows/'))
+    for k in names[:10]: w.mv(k, k[:-4] + ' другое имя.bin')
+    for i, k in enumerate(names[10:20]): w.mv(k, f'Папка/{i}.bin')
+    for i in range(15): w.rm(f'Новое/новый {i:03}.bin')
+    w('mv', '/Новое', '/Папка/Внутри')
+    log, saved, start = os.path.join(W, 'log'), os.path.join(W, 'states'), os.path.join(W, 'start.vhd')
+    os.makedirs(saved)
+    shutil.copy(IMG, start)
+    assert not w.run(stand, '--log', log), 'the run itself was refused'
+    r = run(stand, 'states', start, str(off), log, '--tear', '4096' if name == 'cut' else '512', '--save', saved, '30')
+    print(r.stdout, r.stderr)
+    lost = unrepaired = unmarked = 0
+    for s in sorted(os.listdir(saved)):
+        shutil.move(os.path.join(saved, s), IMG)
+        v = attach('ReadWrite')
+        marked = 'NOT' not in run('fsutil', 'dirty', 'query', v).stdout.upper()
+        c = run('chkdsk', v, '/f', '/x')
+        again = run('chkdsk', v, '/f', '/x')
+        got = list(tree(v + '\\').values())
+        detach()
+        gone = [k for k, h in old.items() if h not in got]
+        lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + (not marked and c.returncode != 0)
+        print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}')
+        if gone: print(c.stdout[-1200:])
+    print(f'VERDICT: old files gone in {lost} states, not repaired {unrepaired}, damaged and not marked {unmarked}')
+    return 2 if lost or unrepaired or unmarked else 0
 
 
-def main(exe, name, cluster='4096'):
-    m = {}
-    e = Engine(os.path.abspath(exe), new_disk(cluster, MB.get(name, 1024)))
-    m |= want(os.path.join(SRC, 'win'), 'Windows')
-    globals()['s_' + name](e, m)
-    print(f'{name}, cluster {cluster}: the engine worked {e.time:.0f} s, refusals {len(e.refused)}')
-    for x in e.refused[:5]: print('  refused', x)
+MB = {'photos': 520, 'many': 300, 'folder': 200}
+
+
+def main(stand, name, cluster='4096'):
+    stand = os.path.abspath(stand)
+    if name.startswith('cut'):
+        return cut(stand, name)
+    off = new_disk(cluster, MB.get(name, 400))
+    w = Work(off)
+    globals()['s_' + name](w)
+    refused, m = w.run(stand), w.model
+    if name == 'damage': break_disk(off)
 
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)
     got = tree(v + '\\')
     detach()
     v = attach('ReadWrite')
-    open(v + '\\written by Windows.txt', 'w').write('ok')
+    try:
+        open(v + '\\written by Windows.txt', 'w').write('ok')
+    except OSError as x:
+        print('Windows cannot write:', x); got['Windows cannot write'] = '-'
     c2 = run('chkdsk', v, '/f', '/x')
     detach()
     wrong = [k for k in m if k in got and got[k] != m[k]]
-    extra = [k for k in got if k not in m]
     missing = [k for k in m if k not in got]
-    print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, extra {len(extra)}')
-    print(' ', missing[:3], wrong[:3], extra[:3])
+    # A refused rename leaves the old name: its content is still a content we know.
+    strange = [k for k in got if k not in m and not (refused and got[k] in m.values())]
+    print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, strange {len(strange)}')
+    print(' ', missing[:3], wrong[:3], strange[:3])
     print(f'chkdsk: read-only {c1.returncode}, /f {c2.returncode}')
     if c1.returncode or c2.returncode: print(c1.stdout[-1500:], c2.stdout[-1500:])
-
-    damaged = c1.returncode or c2.returncode or wrong or extra or (missing and not e.refused)
     if name == 'damage':
-        print('VERDICT:', 'the judge sees damage' if c1.returncode and c2.returncode else 'THE JUDGE IS BLIND')
-        return 0 if c1.returncode and c2.returncode else 2
-    print('VERDICT:', 'DAMAGE' if damaged else 'refused, nothing damaged' if e.refused else 'clean')
-    return 2 if damaged else 1 if e.refused else 0
+        sees = c1.returncode and c2.returncode
+        print('VERDICT:', 'the judge sees damage' if sees else 'THE JUDGE IS BLIND')
+        return 0 if sees else 2
+    damaged = c1.returncode or c2.returncode or wrong or strange or (missing and not refused)
+    print('VERDICT:', 'DAMAGE' if damaged else f'{refused} refused, nothing damaged' if refused else 'clean')
+    return 2 if damaged else 1 if refused else 0
 
 
 if __name__ == '__main__':
