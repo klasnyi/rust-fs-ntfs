@@ -247,7 +247,8 @@ impl<R: Raw> Disk<R> {
     }
 
     /// Tells content of places used before from the rest, and drops what lies in places given
-    /// back: nothing will lead there.
+    /// back: nothing will lead there. Places marked free all along are not in the journal, for
+    /// something else may be written there before the next record.
     fn sort_out(&mut self, waiting: &mut BTreeMap<u64, Waiting>) -> Result<(), String> {
         if self.map.clusters.is_empty() {
             return Ok(());
@@ -264,11 +265,19 @@ impl<R: Raw> Disk<R> {
                 used = self.in_use(at, waiting)?;
             }
             let w = waiting.get_mut(&at).expect("just listed");
-            if !used.1 {
-                waiting.remove(&at);
-            } else if w.step == Step::Content && used.0 {
-                w.step = Step::Again;
+            match used {
+                (true, false) => drop(waiting.remove(&at)),
+                (false, false) => w.step = Step::Content,
+                (true, true) if w.step == Step::Content => w.step = Step::Again,
+                _ => {}
             }
+        }
+        // Content in a used place may stay out of a journal too short for it: then it is on the
+        // disk before the journal tells of the files it belongs to.
+        let room = self.journal.as_ref().map_or(0, Journal::room);
+        if waiting.values().filter(|w| w.step != Step::Content).count() > room {
+            let again = waiting.values_mut().filter(|w| w.step == Step::Again);
+            again.for_each(|w| w.step = Step::Content);
         }
         Ok(())
     }
@@ -279,26 +288,12 @@ impl<R: Raw> Disk<R> {
             return Ok(());
         };
         let mut done = Ok(());
-        let count = |least| {
-            waiting
-                .values()
-                .filter(|w| w.step != Step::Content && w.step != least)
-                .count()
-        };
-        // Content in a used place may be left out: the order alone kept it before.
-        let least = if count(Step::Content) <= journal.room() {
-            Step::Content
-        } else {
-            Step::Again
-        };
-        if count(least) > journal.room() {
+        let count = waiting.values().filter(|w| w.step != Step::Content).count();
+        if count > journal.room() {
             done = journal.erase(&mut self.raw);
-        } else if count(least) > 0 {
+        } else if count > 0 {
             let mut changes = Vec::new();
-            for (&at, w) in waiting
-                .iter()
-                .filter(|(_, w)| w.step != Step::Content && w.step != least)
-            {
+            for (&at, w) in waiting.iter().filter(|(_, w)| w.step != Step::Content) {
                 // Large content goes past the queue and may be there before the next record.
                 let mut before = ANY;
                 if w.step != Step::Again {

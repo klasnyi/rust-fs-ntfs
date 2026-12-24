@@ -1,0 +1,284 @@
+//! What must not cost anybody a file: a batch too long for the journal, a disk that fails and
+//! goes on, a damaged map of used places, a log that cannot be read.
+
+use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::{bitmap, fsck, mft_io, mkfs};
+use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::format::format;
+use ntfs_layer::volume::{Id, Volume, ROOT};
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+const SIZE: u64 = 16 << 20;
+
+#[derive(Clone)]
+struct State {
+    data: Vec<u8>,
+    /// How many writes the disk still takes.
+    left: usize,
+    /// It fails only once, and then goes on.
+    once: bool,
+    bad: Range<u64>,
+    /// Every write, and an empty one for a barrier.
+    log: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+struct Ram(Arc<Mutex<State>>);
+
+impl Raw for Ram {
+    fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+        let s = self.0.lock().unwrap();
+        if s.bad.start < o + b.len() as u64 && o < s.bad.end {
+            return Err("a bad sector".into());
+        }
+        b.copy_from_slice(&s.data[o as usize..o as usize + b.len()]);
+        Ok(())
+    }
+    fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        if s.left == 0 {
+            if s.once {
+                s.left = usize::MAX;
+            }
+            return Err("the write failed".into());
+        }
+        s.left -= 1;
+        s.log.push((o, b.to_vec()));
+        s.data[o as usize..o as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        self.0.lock().unwrap().log.push((0, Vec::new()));
+        Ok(())
+    }
+}
+
+impl Ram {
+    fn new(data: Vec<u8>) -> Self {
+        Ram(Arc::new(Mutex::new(State {
+            data,
+            left: usize::MAX,
+            once: false,
+            bad: 0..0,
+            log: Vec::new(),
+        })))
+    }
+    fn data(&self) -> Vec<u8> {
+        self.0.lock().unwrap().data.clone()
+    }
+    fn power(&self, writes: usize, once: bool) {
+        let mut s = self.0.lock().unwrap();
+        (s.left, s.once) = (writes, once);
+    }
+    /// Runs `f` and tells how many writes it made.
+    fn count(&self, f: impl FnOnce()) -> usize {
+        self.power(usize::MAX, false);
+        f();
+        usize::MAX - self.0.lock().unwrap().left
+    }
+    fn open(&self, writable: bool) -> Result<Volume<Ram>, String> {
+        Volume::open(Disk::new(self.clone(), SIZE, 512)?, writable).map_err(|e| e.to_string())
+    }
+}
+
+fn empty() -> Ram {
+    let r = Ram::new(vec![0; SIZE as usize]);
+    format(r.clone(), SIZE, 512, "").unwrap();
+    r
+}
+
+fn read(v: &mut Volume<Ram>, id: Id) -> Vec<u8> {
+    let mut b = vec![0; v.stat(id).unwrap().size as usize];
+    let mut at = 0;
+    while at < b.len() {
+        at += v.read(id, at as u64, &mut b[at..]).unwrap();
+    }
+    b
+}
+
+#[test]
+fn a_batch_too_long_for_the_journal_leaves_files_whole() {
+    const FILES: usize = 600;
+    let start = empty();
+    let mut v = start.open(true).unwrap();
+    for i in 0..FILES {
+        let id = v.create(ROOT, &format!("{i}"), false).unwrap();
+        v.write(id, 0, &[b'a'; 1000]).unwrap();
+    }
+    v.close().unwrap();
+    let whole = Ram::new(start.data());
+    let mut v = whole.open(true).unwrap();
+    for i in 0..FILES {
+        let id = v.find(ROOT, &format!("{i}")).unwrap();
+        v.write(id, 1000, &[b'b'; 3000]).unwrap();
+    }
+    v.close().unwrap();
+    let log = std::mem::take(&mut whole.0.lock().unwrap().log);
+    let (mut disk, mut tried) = (start.data(), 0);
+    for (n, (at, bytes)) in log.iter().enumerate() {
+        disk[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+        // The power goes off at every barrier and at some of the writes between them.
+        if !bytes.is_empty() && n % 50 != 0 {
+            continue;
+        }
+        let mut v = Ram::new(disk.clone())
+            .open(true)
+            .unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+        for i in 0..FILES {
+            let id = v.find(ROOT, &format!("{i}")).unwrap();
+            let b = read(&mut v, id);
+            let good = b == [b'a'; 1000] || b.len() == 4000 && b[..1000] == [b'a'; 1000] && b[1000..] == [b'b'; 3000];
+            assert!(good, "cut at {n}: file {i} is {} bytes nobody wrote", b.len());
+        }
+        tried += 1;
+    }
+    assert!(tried > 20, "{tried}");
+}
+
+#[test]
+fn a_file_whose_place_is_marked_free_is_still_written() {
+    let r = empty();
+    let mut v = r.open(true).unwrap();
+    let id = v.create(ROOT, "file", false).unwrap();
+    v.write(id, 0, &[b'a'; 5000]).unwrap();
+    v.close().unwrap();
+    let at = r.data().windows(5000).position(|w| w == [b'a'; 5000]).unwrap() as u64;
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    bitmap::free_io(&mut d, &map, at / 4096, 2).unwrap();
+    d.commit().unwrap();
+
+    let mut v = r.open(true).unwrap();
+    let id = v.find(ROOT, "file").unwrap();
+    v.write(id, 0, &[b'b'; 5000]).unwrap();
+    v.close().unwrap();
+    let mut v = r.open(false).unwrap();
+    let id = v.find(ROOT, "file").unwrap();
+    assert!(read(&mut v, id) == [b'b'; 5000], "the volume said the file was written");
+}
+
+#[test]
+fn blocks_smaller_than_a_sector_are_only_read() {
+    for block in [512, 1024, 2048] {
+        let r = Ram::new(vec![0; SIZE as usize]);
+        let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+        mkfs::format_filesystem(&mut d, SIZE, block, 1024, None, Some(1)).unwrap();
+        d.commit().unwrap();
+        let open = |writable| Volume::open(Disk::new(r.clone(), SIZE, 4096).unwrap(), writable);
+        assert!(open(true).is_err(), "blocks of {block}");
+        assert!(open(false).unwrap().list(ROOT).unwrap().is_empty());
+        assert!(r.open(true).is_ok(), "sectors of 512 suit every block");
+    }
+}
+
+#[test]
+fn after_a_failed_write_no_place_gets_two_files() {
+    let start = empty();
+    let mut v = start.open(true).unwrap();
+    let id = v.create(ROOT, "old", false).unwrap();
+    v.write(id, 0, &[b'a'; 1000]).unwrap();
+    v.close().unwrap();
+    // The disk fails once while "old" gets longer; then "old" is cut and "other" is written.
+    let work = |r: &Ram, fail: usize| {
+        let mut v = r.open(true).unwrap();
+        let id = v.find(ROOT, "old").unwrap();
+        v.set_times(id, Default::default()).unwrap();
+        v.sync().unwrap();
+        r.power(fail, true);
+        let mut failed = v.write(id, 0, &[b'a'; 300_000]).is_err();
+        failed |= v.sync().is_err();
+        r.power(usize::MAX, false);
+        if failed {
+            let _ = v.set_size(id, 1000);
+            if let Ok(other) = v.create(ROOT, "other", false) {
+                let _ = v.write(other, 0, &[b'b'; 300_000]);
+            }
+        }
+        failed
+    };
+    let mut fail = 0;
+    loop {
+        let r = Ram::new(start.data());
+        if !work(&r, fail) {
+            break;
+        }
+        // The power goes off here: the volume was not closed.
+        let mut v = r.open(true).unwrap_or_else(|e| panic!("failed at {fail}: {e}"));
+        let id = v.find(ROOT, "old").unwrap();
+        let b = read(&mut v, id);
+        assert!(
+            b.iter().all(|&b| b == b'a'),
+            "failed at {fail}: the content of another file"
+        );
+        fail += 1;
+    }
+    assert!(fail > 5, "{fail}");
+}
+
+/// Record 3 and its copy tell whether the volume is closed; Windows compares them.
+#[test]
+fn a_cut_while_the_mark_goes_leaves_no_copy_behind() {
+    let start = empty();
+    let mut tried = 0;
+    let work = |r: &Ram| {
+        let Ok(mut v) = r.open(true) else { return };
+        if let Ok(id) = v.create(ROOT, "file", false) {
+            let _ = v.write(id, 0, &[1; 3000]);
+        }
+        let _ = v.close();
+    };
+    let whole = Ram::new(start.data());
+    let writes = whole.count(|| work(&whole));
+    for n in 0..writes {
+        let cut = Ram::new(start.data());
+        cut.power(n, false);
+        work(&cut);
+        let again = Ram::new(cut.data());
+        let open = again.count(|| drop(again.open(true)));
+        for m in 0..open {
+            let r = Ram::new(cut.data());
+            r.power(m, false);
+            let _ = r.open(true);
+            r.power(usize::MAX, false);
+            drop(r.open(true).unwrap_or_else(|e| panic!("cut at {n}, then at {m}: {e}")));
+            let report = fsck::check_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
+            assert!(
+                !report.dirty && report.findings.is_empty(),
+                "cut at {n}, then at {m}: {:?}",
+                report.findings
+            );
+            tried += 1;
+        }
+    }
+    assert!(tried > 20, "{tried}");
+}
+
+#[test]
+fn files_are_read_when_the_log_cannot_be() {
+    let start = empty();
+    let mut v = start.open(true).unwrap();
+    let id = v.create(ROOT, "photo", false).unwrap();
+    v.write(id, 0, &[b'a'; 9000]).unwrap();
+    v.close().unwrap();
+    let mut d = Disk::new(start.clone(), SIZE, 512).unwrap();
+    let (params, _) = mft_io::read_mft_record_io(&mut d, 2).unwrap();
+    let record = (params.mft_lcn * params.cluster_size + 2 * params.file_record_size) as usize;
+    let look = |r: &Ram, what: &str| {
+        let mut v = r.open(false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let id = v.find(ROOT, "photo").unwrap();
+        assert!(read(&mut v, id) == [b'a'; 9000], "{what}");
+    };
+    let log = start.data().windows(4).position(|w| w == b"RSTR").unwrap() as u64;
+    for (what, at) in [("the first pages", log), ("our place", log + (16 << 10))] {
+        let r = Ram::new(start.data());
+        r.0.lock().unwrap().bad = at..at + 512;
+        look(&r, what);
+    }
+    let torn = Ram::new(start.data());
+    torn.0.lock().unwrap().data[record + 510] ^= 1;
+    look(&torn, "a torn record of the log");
+    let mut b = [0; 4];
+    d.read_exact_at(record as u64, &mut b).unwrap();
+    assert_eq!(&b, b"FILE", "the record was found");
+}

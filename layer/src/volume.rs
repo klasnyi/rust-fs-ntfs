@@ -94,10 +94,19 @@ impl<R: Raw> Volume<R> {
     /// Refused for writing, with nothing written: a volume not closed properly, by us or by
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
-        let mut journal = journal(&mut disk)?;
-        let last = match &mut journal {
-            Some(j) => j.last(&mut disk.raw)?,
-            None => None,
+        let block = read::read_volume_info(&mut disk)?.cluster_size;
+        if writable && (block as usize) < disk.sector() {
+            // Windows makes no such volumes; one sector would hold blocks of several files.
+            return Err(Error::refused(format!("blocks of {block} bytes on larger sectors")));
+        }
+        // A log that cannot be read is no reason to keep files from being read.
+        let mut journal = journal(&mut disk).unwrap_or(None);
+        let last = match journal.as_mut().map(|j| j.last(&mut disk.raw)) {
+            Some(Err(_)) => {
+                journal = None;
+                None
+            }
+            last => last.transpose()?.flatten(),
         };
         if let Some(changes) = last {
             // Read only, they stay in memory and the disk is left as it is.
@@ -105,6 +114,7 @@ impl<R: Raw> Volume<R> {
             if writable {
                 disk.commit()?;
                 disk.journal = journal.take();
+                disk.map = map(&mut disk)?;
                 fsck::clear_dirty_io(&mut disk)?;
                 disk.commit()?;
                 journal = disk.journal.take();
@@ -112,7 +122,6 @@ impl<R: Raw> Volume<R> {
             }
         }
         disk.journal = journal;
-        read::read_volume_info(&mut disk)?;
         if writable {
             fsck::prepare_rw_mount_io(&mut disk)?;
         }
@@ -174,6 +183,10 @@ impl<R: Raw> Volume<R> {
     fn change<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
         if !self.writable {
             return Err(Error::refused("the volume is open for reading only"));
+        }
+        if self.broken {
+            // The journal may tell of places this change would give to another file.
+            self.sync()?;
         }
         if !self.marked {
             // What an earlier program left there must not be taken for ours.
