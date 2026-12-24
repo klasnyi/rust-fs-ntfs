@@ -72,13 +72,17 @@ def files(sub, sizes, name):
     return d
 
 
-def new_disk(cluster, mb, count=60, largest=200_000, short=False):
-    """Windows formats the disk and writes the first files."""
+def new_disk(cluster, mb, count=60, largest=200_000, short=False, stand=None):
+    """Windows formats the disk, or `stand` does over what Windows made, and Windows writes the first files."""
     shutil.rmtree(W, ignore_errors=True)
     os.makedirs(SRC)
     diskpart(f'create vdisk file="{IMG}" maximum={mb} type=fixed', f'select vdisk file="{IMG}"', 'attach vdisk',
-             'convert mbr', 'create partition primary', f'format fs=ntfs unit={cluster} label=JUDGE quick', 'assign')
+             'convert mbr', 'create partition primary', f'format fs={'exfat' if stand else 'ntfs'} unit={cluster} label=JUDGE quick', 'assign')
     detach()
+    if stand:
+        start, sectors = struct.unpack('<II', open(IMG, 'rb').read(512)[454:462])
+        r = run(stand, 'format', IMG, str(start * 512), str(sectors * 512), 'Наш диск')
+        assert r.returncode == 0, r.stderr
     v = attach('ReadWrite')
     if short: assert run('fsutil', '8dot3name', 'set', v, '0').returncode == 0, 'short names'
     shutil.copytree(files('win', [R.randrange(largest) for _ in range(count)], 'Из Windows {:03}.bin'), v + '\\Windows')
@@ -187,6 +191,11 @@ def s_folder(w):
 def s_many(w):
     for q in range(160): d = files(f'm/п{q:03}', [40] * 250, 'ф{:04}.txt')
     w.put(os.path.dirname(d), 'Тысячи')
+
+
+def s_format(w):
+    """The disk was formatted by us, not by Windows."""
+    s_ops(w)
 
 
 def s_photos(w):
@@ -365,7 +374,7 @@ def main(stand, name, cluster='4096'):
     stand = os.path.abspath(stand)
     if name.startswith('cut'):
         return cut(stand, name, cluster)
-    off = new_disk(cluster, MB.get(name, 400) + (700 if name == 'folder' and cluster != '4096' else 0), short=name == 'short')
+    off = new_disk(cluster, MB.get(name, 400) + (700 if name == 'folder' and cluster != '4096' else 0), short=name == 'short', stand=stand if name == 'format' else None)
     w = Work(off)
     globals()['s_' + name](w)
     if name == 'short': names(off, 0x27, 0x3B, 0x50)

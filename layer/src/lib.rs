@@ -1,4 +1,7 @@
 //! What the Finder module and the app ask of the NTFS engine.
 
+#[cfg(target_os = "macos")]
+pub mod device;
 pub mod disk;
+pub mod format;
 pub mod volume;

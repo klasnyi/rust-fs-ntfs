@@ -1,0 +1,93 @@
+//! A new NTFS volume on a disk that held something else.
+
+use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::format::format;
+use ntfs_layer::volume::{Volume, ROOT};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// Every write in order; blocks never written read as old data.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<(HashMap<u64, Vec<u8>>, Vec<(u64, usize)>, Vec<usize>)>>);
+const BLOCK: usize = 512;
+const OLD: u8 = 0xE5;
+
+impl Raw for Log {
+    fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+        let s = self.0.lock().unwrap();
+        for (i, c) in b.chunks_mut(BLOCK).enumerate() {
+            match s.0.get(&(o / BLOCK as u64 + i as u64)) {
+                Some(d) => c.copy_from_slice(d),
+                None => c.fill(OLD),
+            }
+        }
+        Ok(())
+    }
+    fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+        assert!(o % BLOCK as u64 == 0 && b.len() % BLOCK == 0, "not whole sectors");
+        let mut s = self.0.lock().unwrap();
+        for (i, c) in b.chunks(BLOCK).enumerate() {
+            s.0.insert(o / BLOCK as u64 + i as u64, c.to_vec());
+        }
+        s.1.push((o, b.len()));
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        let n = s.1.len();
+        s.2.push(n);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_formatted_disk_opens_empty_and_takes_files() {
+    let (log, size) = (Log::default(), 64 << 20);
+    format(log.clone(), size, 512, "Флешка Ёж").unwrap();
+    let mut v = Volume::open(Disk::new(log.clone(), size, 512).unwrap(), true).unwrap();
+    let info = v.info().unwrap();
+    assert_eq!((info.label.as_str(), info.block), ("Флешка Ёж", 4096));
+    assert!(
+        info.total > size - 8192 && info.free > size - (8 << 20),
+        "{} of {}",
+        info.free,
+        info.total
+    );
+    assert!(v.list(ROOT).unwrap().is_empty());
+    for i in 0..300 {
+        let id = v.create(ROOT, &format!("Файл {i}.txt"), false).unwrap();
+        v.write(id, 0, &vec![i as u8; i * 100]).unwrap();
+    }
+    v.close().unwrap();
+    let mut d = Disk::new(log, size, 512).unwrap();
+    let report = fs_ntfs::fsck::check_io(&mut d).unwrap();
+    assert!(report.findings.is_empty() && !report.dirty, "{:?}", report.findings);
+}
+
+/// Pulled out in the middle, the disk must not look like a whole one: neither old nor new.
+#[test]
+fn the_first_sector_is_erased_first_and_written_last() {
+    let (log, size) = (Log::default(), 64 << 20);
+    format(log.clone(), size, 512, "").unwrap();
+    let s = log.0.lock().unwrap();
+    let first: Vec<usize> = (0..s.1.len()).filter(|&i| s.1[i].0 == 0).collect();
+    assert_eq!(first, [0, s.1.len() - 1], "writes to the first sector");
+    assert!(
+        s.2.contains(&2) && s.2.contains(&(s.1.len() - 1)),
+        "a barrier after the erasing and before the end"
+    );
+    assert_eq!(*s.2.last().unwrap(), s.1.len(), "and at the end");
+    // The last sectors hold no old file system either.
+    let end = size / BLOCK as u64;
+    assert!((end - 128..end - 1).all(|i| s.0[&i].iter().all(|&b| b == 0)));
+}
+
+#[test]
+fn what_cannot_be_done_is_refused_before_the_first_write() {
+    let log = Log::default();
+    let long = "д".repeat(33);
+    for (size, sector, label) in [(64 << 20, 4096, ""), (1 << 20, 512, ""), (64 << 20, 512, long.as_str())] {
+        assert!(format(log.clone(), size, sector, label).is_err());
+    }
+    assert!(log.0.lock().unwrap().1.is_empty());
+}

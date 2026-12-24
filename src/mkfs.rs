@@ -806,19 +806,15 @@ pub fn format_with_plan(dev: &mut dyn BlockIo, plan: &FormatPlan) -> Result<(), 
     }
 
     // 4. $Bitmap data -----------------------------------------------------
-    let mut bitmap = vec![0u8; (bitmap_clusters * cluster_size as u64) as usize];
     // Mark every cluster we've placed on disk.
+    let mut used: Vec<(u64, u64)> = Vec::new();
     let mut allocate = |start: u64, count: u64| -> Result<(), Error> {
-        for c in start..start + count {
-            if c >= cluster_count {
-                return Err(Error::io(format!(
-                    "tried to allocate cluster {c} past volume end {cluster_count}"
-                )));
-            }
-            let byte = (c / 8) as usize;
-            let bit = (c % 8) as u8;
-            bitmap[byte] |= 1u8 << bit;
+        if start + count > cluster_count {
+            return Err(Error::io(format!(
+                "tried to allocate clusters {start}+{count} past volume end {cluster_count}"
+            )));
         }
+        used.push((start, start + count));
         Ok(())
     };
     // $Boot's MFT record claims a 2-cluster $DATA (covering 8192
@@ -839,13 +835,13 @@ pub fn format_with_plan(dev: &mut dyn BlockIo, plan: &FormatPlan) -> Result<(), 
     allocate(backup_boot_lcn, 1)?;
     // Trailing bits past `cluster_count` (within the final byte) must be
     // set so they are never picked by the allocator.
-    if !cluster_count.is_multiple_of(8) {
-        let last_byte = (cluster_count / 8) as usize;
-        for bit in (cluster_count % 8)..8 {
-            bitmap[last_byte] |= 1u8 << bit;
-        }
-    }
-    dev.write_all_at(bitmap_lcn * cluster_size as u64, &bitmap)?;
+    used.push((cluster_count, cluster_count.next_multiple_of(8)));
+    write_bitmap(
+        dev,
+        bitmap_lcn * cluster_size as u64,
+        bitmap_clusters * cluster_size as u64,
+        &used,
+    )?;
 
     // 4b. $Secure:$SDS data ----------------------------------------------
     //
@@ -3169,6 +3165,30 @@ fn write_filled(dev: &mut dyn BlockIo, offset: u64, len: u64, fill: u8) -> Resul
         dev.write_all_at(off, &buf[..n])?;
         off += n as u64;
         remain -= n as u64;
+    }
+    Ok(())
+}
+
+/// Write a bitmap of `len` bytes with the bits of the `used` ranges set, in
+/// pieces: for a volume of 8 TB it is 256 MB.
+fn write_bitmap(
+    dev: &mut dyn BlockIo,
+    offset: u64,
+    len: u64,
+    used: &[(u64, u64)],
+) -> Result<(), Error> {
+    const CHUNK: u64 = 1 << 20;
+    let mut buf = Vec::new();
+    for at in (0..len).step_by(CHUNK as usize) {
+        let n = CHUNK.min(len - at);
+        buf.clear();
+        buf.resize(n as usize, 0u8);
+        for &(from, to) in used {
+            for bit in from.max(at * 8)..to.min((at + n) * 8) {
+                buf[(bit / 8 - at) as usize] |= 1 << (bit % 8);
+            }
+        }
+        dev.write_all_at(offset + at, &buf)?;
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! The test stand: works on an image through the layer, as Finder will, and remembers every write.
 //!
 //!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N] [--device SIZE]
+//!   stand format <image> <offset> <size> <label>
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
 //! `--every N` sends the changes to the disk after every N operations, as time does in real work.
@@ -125,14 +126,7 @@ impl Raw for Image {
         match self.sync.as_str() {
             "none" => Ok(()),
             #[cfg(target_os = "macos")]
-            how if self.device => {
-                // DKIOCSYNCHRONIZE from <sys/disk.h>: the whole disk, as a barrier or to the end.
-                let what = [0u64, 0, if how == "barrier" { 2 } else { 0 }];
-                match unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&self.file), 0x8018_6416, &what) } {
-                    -1 => Err(err("barrier")(std::io::Error::last_os_error())),
-                    _ => Ok(()),
-                }
-            }
+            how if self.device => ntfs_layer::device::flush(&self.file, how != "barrier"),
             #[cfg(target_os = "macos")]
             "barrier" => {
                 match unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&self.file), libc::F_BARRIERFSYNC) } {
@@ -646,6 +640,15 @@ fn main() {
             opt("--every", 1).map_or(usize::MAX, |s| s.parse().unwrap()),
             opt("--device", 1).map(|s| s.parse().unwrap()),
         ),
+        ["format", image, offset, size, label] => {
+            Image::open(image, offset.parse().unwrap(), true, Some(size.parse().unwrap())).and_then(
+                |(mut raw, size)| {
+                    raw.device = false;
+                    ntfs_layer::format::format(raw, size, SECTOR as u32, label).map_err(|e| e.to_string())?;
+                    Ok(0)
+                },
+            )
+        }
         ["states", image, offset, log, script, ..] => {
             let save = opt("--save", 1).map(|d| (d, opt("--save", 2).unwrap().parse().unwrap()));
             let num = |name, or| opt(name, 1).map_or(or, |s| s.parse().unwrap());

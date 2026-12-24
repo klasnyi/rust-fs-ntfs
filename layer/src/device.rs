@@ -1,0 +1,64 @@
+//! A partition the system has opened for us, and what Swift calls.
+
+use crate::disk::Raw;
+use std::ffi::{c_char, c_int, CStr};
+use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
+
+pub struct Device(pub ManuallyDrop<File>);
+
+/// Everything written so far is on the disk before what is written next, or, with `end`, now.
+pub fn flush(file: &File, end: bool) -> Result<(), String> {
+    // DKIOCSYNCHRONIZE from <sys/disk.h>, for the whole disk; 2 asks for a barrier only.
+    let what = [0u64, 0, if end { 0 } else { 2 }];
+    match unsafe { libc::ioctl(file.as_raw_fd(), 0x8018_6416, &what) } {
+        -1 => Err(format!("flush: {}", std::io::Error::last_os_error())),
+        _ => Ok(()),
+    }
+}
+
+impl Raw for Device {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.0.read_exact_at(buf, offset).map_err(|e| format!("read: {e}"))
+    }
+    fn write(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        self.0.write_all_at(buf, offset).map_err(|e| format!("write: {e}"))
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        flush(&self.0, true)
+    }
+}
+
+/// Formats the partition open for reading and writing as `fd`, `size` bytes long. 0: done. 1: not
+/// done, and `message` says why, cut to `room` bytes with the closing zero. `fd` stays open.
+///
+/// # Safety
+/// `label` is a C string in UTF-8; `message` has room for `room` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn disks_format_ntfs(
+    fd: c_int,
+    size: u64,
+    sector: u32,
+    label: *const c_char,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    let label = CStr::from_ptr(label).to_string_lossy();
+    let device = Device(ManuallyDrop::new(File::from_raw_fd(fd)));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::format::format(device, size, sector, &label).map_err(|e| e.to_string())
+    }));
+    let why = match done {
+        Ok(Ok(())) => return 0,
+        Ok(Err(why)) => why,
+        Err(_) => "the engine stopped".into(),
+    };
+    if room > 0 {
+        let n = why.floor_char_boundary(room - 1);
+        std::ptr::copy_nonoverlapping(why.as_ptr(), message.cast(), n);
+        *message.add(n) = 0;
+    }
+    1
+}

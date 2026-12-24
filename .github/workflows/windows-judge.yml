@@ -46,6 +46,7 @@ jobs:
           - { scenario: folder, cluster: 4096 }
           - { scenario: folder, cluster: 65536 }
           - { scenario: many, cluster: 4096 }
+          - { scenario: format, cluster: 4096 }
           - { scenario: photos, cluster: 4096 }
           - { scenario: pieces, cluster: 4096 }
           - { scenario: manypieces, cluster: 4096 }
