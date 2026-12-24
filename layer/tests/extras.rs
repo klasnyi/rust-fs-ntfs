@@ -192,3 +192,41 @@ fn the_label_changes() {
     }
     assert!(v.set_label(&"й".repeat(33)).is_err());
 }
+
+/// Linux writes such names as they are. They are shown, opened, renamed and removed like any other.
+#[test]
+fn names_another_system_left_as_they_are_can_be_worked_with() {
+    let (mut v, r) = volume();
+    for i in 0..3 {
+        let id = v.create(ROOT, &format!("a:b{i}"), false).unwrap();
+        v.write(id, 0, &[i; 10]).unwrap();
+    }
+    v.close().unwrap();
+    let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let (ours, theirs) = (units("a\u{F022}b"), units("a:b"));
+    let mut data = r.0.lock().unwrap();
+    let places: Vec<_> = (0..data.len() - 6).filter(|&i| data[i..i + 6] == ours).collect();
+    assert!(places.len() >= 6, "in the records and in the folder");
+    places.into_iter().for_each(|i| data[i..i + 6].copy_from_slice(&theirs));
+    drop(data);
+
+    let mut v = open(&r);
+    let id = v.find(ROOT, "a:b0").unwrap();
+    assert_eq!(v.stat(id).unwrap().size, 10);
+    assert!(v.create(ROOT, "a:b0", false).is_err(), "a second file by the same name");
+    v.rename(ROOT, "a:b1", ROOT, "c:d", false).unwrap();
+    v.remove(ROOT, "a:b2").unwrap();
+    v.set_attribute(id, "note", Some(b"x")).unwrap();
+    let mut v = again(v, &r);
+    let names = v.list(ROOT).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(sorted(names), ["a:b0", "c:d"]);
+}
+
+#[test]
+fn the_root_takes_marks_too() {
+    let (mut v, r) = volume();
+    v.set_marks(ROOT, HIDDEN, 0).unwrap();
+    assert_eq!(v.stat(ROOT).unwrap().file_attributes & 3, HIDDEN);
+    v.set_marks(ROOT, 0, HIDDEN).unwrap();
+    again(v, &r);
+}

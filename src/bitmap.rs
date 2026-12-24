@@ -267,18 +267,52 @@ pub fn find_free_run_io<T: BlockIo + ?Sized>(
     n_clusters: u64,
     hint_lcn: u64,
 ) -> Result<Option<u64>, Error> {
+    let from = search_from_io(io, bm, n_clusters, hint_lcn)?;
     // What was given back only in memory costs a flush, so it comes second.
+    let mut found = None;
     if io.holds_back() {
         let mut settled = OnDisk {
             io: &mut *io,
             and_waiting: true,
         };
-        let found = scan_free_run_io(&mut settled, bm, n_clusters, hint_lcn)?;
-        if found.is_some() {
-            return Ok(found);
-        }
+        found = scan_free_run_io(&mut settled, bm, n_clusters, from)?;
     }
-    scan_free_run_io(io, bm, n_clusters, hint_lcn)
+    if found.is_none() {
+        found = scan_free_run_io(io, bm, n_clusters, from)?;
+    }
+    if let (Some(lcn), Some(ended)) = (found, io.searched()) {
+        ended[0] = lcn + n_clusters;
+    }
+    Ok(found)
+}
+
+/// The place right at the hint is the best one, as it goes on a file in one
+/// piece. When it is taken, the search goes on from where the last one
+/// ended rather than over everything in use again.
+fn search_from_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    bm: &BitmapLocation,
+    n_clusters: u64,
+    hint_lcn: u64,
+) -> Result<u64, Error> {
+    let ended = io.searched().map_or(0, |ended| ended[0]);
+    if ended <= hint_lcn || ended >= bm.total_bits {
+        return Ok(hint_lcn);
+    }
+    let some = n_clusters.clamp(1, 1024).min(bm.total_bits - hint_lcn);
+    let bytes = read_range_io(io, bm, hint_lcn, some)?;
+    let free = (0..some).all(|i| {
+        let bit = hint_lcn % 8 + i;
+        !bit_is_set(bytes[(bit / 8) as usize], (bit % 8) as u8)
+    });
+    Ok(if free { hint_lcn } else { ended })
+}
+
+/// How many bytes from the start on are in use whole.
+fn all_in_use(bytes: &[u8]) -> usize {
+    let words = bytes.as_chunks::<8>().0;
+    let words = words.iter().take_while(|w| **w == [0xFF; 8]).count() * 8;
+    words + bytes[words..].iter().take_while(|b| **b == 0xFF).count()
 }
 
 fn scan_free_run_io<T: BlockIo + ?Sized>(
@@ -297,8 +331,10 @@ fn scan_free_run_io<T: BlockIo + ?Sized>(
 
     let mut scan_start = hint_lcn.min(total);
 
-    // Two passes: [hint .. end), then [0 .. hint).
-    for (begin, finish) in [(scan_start, total), (0, scan_start.min(total))] {
+    // Two passes: [hint .. end), then [0 .. hint), and past it as far as a
+    // run that starts before it may go.
+    let across = scan_start.saturating_add(n_clusters - 1).min(total);
+    for (begin, finish) in [(scan_start, total), (0, across)] {
         scan_start = begin; // silence unused-assignment warning
         let _ = scan_start;
         let mut run_start: Option<u64> = None;
@@ -315,6 +351,14 @@ fn scan_free_run_io<T: BlockIo + ?Sized>(
             let mut byte_idx = 0usize;
             let mut bit_in_byte = bit_off_in_byte;
             while cursor < end_bit {
+                if run_start.is_none() && bit_in_byte == 0 {
+                    let skip = all_in_use(&bytes[byte_idx..]);
+                    byte_idx += skip;
+                    cursor += 8 * skip as u64;
+                    if cursor >= end_bit {
+                        break;
+                    }
+                }
                 let byte = bytes[byte_idx];
                 let free = !bit_is_set(byte, bit_in_byte);
                 if free {
@@ -354,18 +398,25 @@ pub fn find_free_runs_io<T: BlockIo + ?Sized>(
     n_clusters: u64,
     hint_lcn: u64,
 ) -> Result<Option<Vec<(u64, u64)>>, Error> {
+    let from = search_from_io(io, bm, n_clusters, hint_lcn)?;
     // What was given back only in memory costs a flush, so it comes second.
+    let mut found = None;
     if io.holds_back() {
         let mut settled = OnDisk {
             io: &mut *io,
             and_waiting: true,
         };
-        let found = scan_free_runs_io(&mut settled, bm, n_clusters, hint_lcn)?;
-        if found.is_some() {
-            return Ok(found);
-        }
+        found = scan_free_runs_io(&mut settled, bm, n_clusters, from)?;
     }
-    scan_free_runs_io(io, bm, n_clusters, hint_lcn)
+    if found.is_none() {
+        found = scan_free_runs_io(io, bm, n_clusters, from)?;
+    }
+    if let (Some(&(lcn, count)), Some(ended)) =
+        (found.as_ref().and_then(|runs| runs.last()), io.searched())
+    {
+        ended[0] = lcn + count;
+    }
+    Ok(found)
 }
 
 fn scan_free_runs_io<T: BlockIo + ?Sized>(
@@ -389,7 +440,16 @@ fn scan_free_runs_io<T: BlockIo + ?Sized>(
             let end_bit = (lcn + CHUNK).min(finish);
             let first_byte = lcn / 8;
             let bytes = read_bitmap_bytes_io(io, bm, first_byte, end_bit.div_ceil(8) - first_byte)?;
-            for cursor in lcn..end_bit {
+            let mut next = lcn;
+            while next < end_bit {
+                if run.is_none() && next.is_multiple_of(8) {
+                    next += 8 * all_in_use(&bytes[(next / 8 - first_byte) as usize..]) as u64;
+                    if next >= end_bit {
+                        break;
+                    }
+                }
+                let cursor = next;
+                next += 1;
                 let bit = cursor - first_byte * 8;
                 if bit_is_set(bytes[(bit / 8) as usize], (bit % 8) as u8) {
                     if let Some(r) = run.take() {
@@ -1168,6 +1228,38 @@ mod tests {
         // Hint at end of bitmap; should wrap and find free run at 0.
         let lcn = find_free_run_io(&mut dev, &bm, 2, 25).unwrap();
         assert_eq!(lcn, Some(0));
+    }
+
+    #[test]
+    fn a_free_run_across_the_hint_is_found() {
+        let mut dev = MemDev::new(8192);
+        let bm = make_bm(4096, 4);
+        // Free: [10..20) only.
+        allocate_io(&mut dev, &bm, 0, 10).unwrap();
+        allocate_io(&mut dev, &bm, 20, 12).unwrap();
+        for hint in 0..32 {
+            let lcn = find_free_run_io(&mut dev, &bm, 9, hint).unwrap();
+            assert!(matches!(lcn, Some(10 | 11)), "hint {hint}: {lcn:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_sees_every_free_cluster_among_whole_bytes_in_use() {
+        let bm = make_bm(4096, 200 / 8);
+        // The first cluster is never a file's.
+        for free in 1..200 {
+            for hint in [0, 1, 63, 64, 100, 199] {
+                let mut dev = MemDev::new(8192);
+                allocate_io(&mut dev, &bm, 0, 200).unwrap();
+                free_io(&mut dev, &bm, free, 1).unwrap();
+                assert_eq!(
+                    find_free_run_io(&mut dev, &bm, 1, hint).unwrap(),
+                    Some(free)
+                );
+                let runs = find_free_runs_io(&mut dev, &bm, 1, hint).unwrap();
+                assert_eq!(runs, Some(vec![(free, 1)]));
+            }
+        }
     }
 
     // --- additional edge cases -------------------------------------------

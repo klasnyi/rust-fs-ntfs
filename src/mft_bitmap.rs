@@ -271,18 +271,23 @@ fn find_free_record_from_io<T: BlockIo + ?Sized>(
     hint: u64,
     floor: u64,
 ) -> Result<Option<u64>, Error> {
+    let hint = hint.max(io.searched().map_or(0, |ended| ended[1]));
     // One given back only in memory costs a flush, so it comes second.
+    let mut found = None;
     if io.holds_back() {
         let mut settled = OnDisk {
             io: &mut *io,
             and_waiting: true,
         };
-        let found = scan_free_record_from_io(&mut settled, bm, hint, floor)?;
-        if found.is_some() {
-            return Ok(found);
-        }
+        found = scan_free_record_from_io(&mut settled, bm, hint, floor)?;
     }
-    scan_free_record_from_io(io, bm, hint, floor)
+    if found.is_none() {
+        found = scan_free_record_from_io(io, bm, hint, floor)?;
+    }
+    if let (Some(record), Some(ended)) = (found, io.searched()) {
+        ended[1] = record + 1;
+    }
+    Ok(found)
 }
 
 fn scan_free_record_from_io<T: BlockIo + ?Sized>(
@@ -300,10 +305,11 @@ fn scan_free_record_from_io<T: BlockIo + ?Sized>(
             let byte_idx = n / 8;
             let bit = (n % 8) as u8;
             let byte = read_bitmap_byte_io(io, bm, byte_idx)?;
-            if (byte >> bit) & 1 == 0 {
-                return Ok(Some(n));
+            let free = (byte >> bit).trailing_ones();
+            if free + u32::from(bit) < 8 && n + u64::from(free) < finish {
+                return Ok(Some(n + u64::from(free)));
             }
-            n += 1;
+            n = (byte_idx + 1) * 8;
         }
     }
     Ok(None)

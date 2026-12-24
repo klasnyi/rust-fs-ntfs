@@ -1,7 +1,7 @@
 //! Files in many pieces, files whose record is full, disks with no room.
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::{fsck, mft_io, mkfs};
+use fs_ntfs::{fsck, index_io, mft_io, mkfs};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::volume::{Id, Volume, ROOT};
 use std::sync::{Arc, Mutex};
@@ -183,6 +183,14 @@ fn a_ring_of_folders_is_not_walked_for_ever() {
     let b = v.create(a, "b", true).unwrap();
     let id = v.create(ROOT, "файл", false).unwrap();
     v.link(ROOT, "файл", b, "второе имя").unwrap();
+    // The inner folder has the outer one in its list under a name of its own.
+    v.create(b, "c", true).unwrap();
+    mft_io::update_mft_record_io(&mut v.disk, b & RECORD, |r| {
+        let entry = index_io::find_index_entry(r, "c", None)?.unwrap();
+        r[entry.record_offset..entry.record_offset + 8].copy_from_slice(&a.to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
     mft_io::update_mft_record_io(&mut v.disk, a & RECORD, |r| {
         let name = attr_io::iter_attributes(r)
             .find(|l| l.type_code == AttrType::FileName as u32)
@@ -198,7 +206,11 @@ fn a_ring_of_folders_is_not_walked_for_ever() {
     let (done, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         v.remove(ROOT, "файл").unwrap();
-        done.send(v.write(id, 0, b"text").is_err()).unwrap();
+        let lost = v.write(id, 0, b"text").is_err();
+        // Whoever opens them one by one comes back to the first, for ever.
+        let a = v.find(ROOT, "a").unwrap();
+        assert!((0..9).try_fold(a, |up, i| v.find(up, ["b", "c"][i % 2])).is_err());
+        done.send(lost).unwrap();
     });
     assert!(wait
         .recv_timeout(std::time::Duration::from_secs(20))

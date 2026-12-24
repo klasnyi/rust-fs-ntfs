@@ -7,15 +7,16 @@ use ntfs_layer::volume::{Volume, ROOT};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Every write in order; blocks never written read as old data.
+/// Every write in order; blocks never written read as old data. The last number is bytes read.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<(HashMap<u64, Vec<u8>>, Vec<(u64, usize)>, Vec<usize>)>>);
+struct Log(Arc<Mutex<(HashMap<u64, Vec<u8>>, Vec<(u64, usize)>, Vec<usize>, usize)>>);
 const BLOCK: usize = 512;
 const OLD: u8 = 0xE5;
 
 impl Raw for Log {
     fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        s.3 += b.len();
         for (i, c) in b.chunks_mut(BLOCK).enumerate() {
             match s.0.get(&(o / BLOCK as u64 + i as u64)) {
                 Some(d) => c.copy_from_slice(d),
@@ -127,4 +128,35 @@ fn only_a_disk_is_formatted_from_swift() {
     assert!(done == 1 && left == [7; 100_000], "the file was written");
     let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
     assert!(why.starts_with("not a disk"), "{why}");
+}
+
+/// The map of used blocks of a large disk is tens of megabytes, and a file is not worth reading it.
+#[test]
+fn a_large_disk_with_much_on_it_is_not_searched_from_the_start_every_time() {
+    let (log, size) = (Log::default(), 1 << 40);
+    format(log.clone(), size, 512, "").unwrap();
+    let mut v = Volume::open(Disk::new(log.clone(), size, 512).unwrap(), true).unwrap();
+    let large = v.create(ROOT, "large", false).unwrap();
+    v.set_size(large, 600 << 30).unwrap();
+    for i in 0..300 {
+        if i == 10 {
+            v.info().unwrap();
+            log.0.lock().unwrap().3 = 0;
+        }
+        let id = v.create(ROOT, &format!("{i}"), false).unwrap();
+        v.write(id, 0, &[7; 10_000]).unwrap();
+        if i % 3 == 0 {
+            v.remove(ROOT, &format!("{i}")).unwrap();
+        }
+        if i % 50 == 0 {
+            v.sync().unwrap();
+        }
+        v.info().unwrap();
+    }
+    let read = log.0.lock().unwrap().3 >> 20;
+    assert!(read < 16, "{read} MB were read");
+    let free = v.info().unwrap().free / 4096;
+    v.close().unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut v.disk).unwrap();
+    assert_eq!(free, fs_ntfs::bitmap::count_free_io(&mut v.disk, &map).unwrap());
 }

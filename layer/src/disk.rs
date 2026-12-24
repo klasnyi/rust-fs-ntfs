@@ -110,6 +110,10 @@ pub struct Disk<R> {
     before: Option<HashMap<u64, Option<Waiting>>>,
     /// The operation needs something that was given back and is not on the disk yet.
     pub commit_first: bool,
+    /// Where the engine found the last free places, see `BlockIo::searched`.
+    searched: [u64; 2],
+    /// Clusters taken since the disk was opened, less those given back.
+    pub taken: i64,
     /// Content went past the queue and no barrier followed it yet.
     unordered: bool,
     cache: HashMap<u64, Vec<u8>>,
@@ -130,6 +134,8 @@ impl<R: Raw> Disk<R> {
             changes: 0,
             before: None,
             commit_first: false,
+            searched: [0; 2],
+            taken: 0,
             unordered: false,
             cache: HashMap::new(),
         })
@@ -454,14 +460,25 @@ impl<R: Raw> Disk<R> {
         Ok(())
     }
 
+    /// How many clusters more are in use with this sector than without it.
+    fn takes(&self, at: u64, w: &Waiting) -> i64 {
+        if w.step != Step::Bits || !self.map.clusters.iter().any(|&(from, to)| (from..to).contains(&at)) {
+            return 0;
+        }
+        let ones = |bytes: &[u8]| bytes.iter().map(|b| i64::from(b.count_ones())).sum::<i64>();
+        ones(&w.data) - ones(&w.was)
+    }
+
     fn wait(&mut self, at: u64, w: Option<Waiting>) {
         let counts = |w: &Waiting| (w.step != Step::Content) as usize;
         self.changes += w.as_ref().map_or(0, counts);
+        self.taken += w.as_ref().map_or(0, |w| self.takes(at, w));
         let old = match w {
             Some(w) => self.waiting.insert(at, w),
             None => self.waiting.remove(&at),
         };
         self.changes -= old.as_ref().map_or(0, counts);
+        self.taken -= old.as_ref().map_or(0, |w| self.takes(at, w));
         if let Some(before) = &mut self.before {
             before.entry(at).or_insert(old);
         }
@@ -561,6 +578,10 @@ impl<R: Raw> BlockIo for Disk<R> {
 
     fn holds_back(&self) -> bool {
         true
+    }
+
+    fn searched(&mut self) -> Option<&mut [u64; 2]> {
+        Some(&mut self.searched)
     }
 
     fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {

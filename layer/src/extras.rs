@@ -36,8 +36,12 @@ impl<R: Raw> Volume<R> {
 
     /// Marks of Windows, `write::file_attr`: hidden, read only.
     pub fn set_marks(&mut self, id: Id, add: u32, remove: u32) -> Result<()> {
-        let path = self.path_of(id)?;
-        self.change(|d| write::set_file_attributes_io(d, &path, FileAttributesChange { add, remove }))
+        let (path, change) = (self.path_of(id)?, FileAttributesChange { add, remove });
+        self.change(|d| match id {
+            // No folder has a name for it.
+            ROOT => write::set_file_attributes_by_record_number_io(d, ROOT, change),
+            _ => write::set_file_attributes_io(d, &path, change),
+        })
     }
 
     pub fn set_label(&mut self, label: &str) -> Result<()> {
@@ -46,7 +50,7 @@ impl<R: Raw> Volume<R> {
 
     /// A symbolic link, as Windows makes one.
     pub fn link_to(&mut self, folder: Id, name: &str, target: &str) -> Result<Id> {
-        let name = to_disk(name);
+        let name = self.new_name(folder, name)?;
         let path = self.path(folder, &name)?;
         let parent = &path[..path.len() - name.len()];
         let target = target.split('/').map(to_disk).collect::<Vec<_>>().join("/");

@@ -88,6 +88,8 @@ pub struct Volume<R: Raw> {
     marked: bool,
     /// The disk failed in the middle of a change: the mark stays for good.
     broken: bool,
+    /// Free clusters when the disk was opened, once somebody has asked.
+    free: Option<i64>,
     /// The folder and the name of every item in use; the engine finds items by path.
     items: HashMap<Id, (Id, String)>,
 }
@@ -142,6 +144,7 @@ impl<R: Raw> Volume<R> {
             writable,
             marked: false,
             broken: false,
+            free: None,
             items: HashMap::new(),
         })
     }
@@ -179,8 +182,17 @@ impl<R: Raw> Volume<R> {
 
     pub fn info(&mut self) -> Result<Info> {
         let v = read::read_volume_info(&mut self.disk)?;
-        let map = bitmap::locate_bitmap_io(&mut self.disk)?;
-        let free = bitmap::count_free_io(&mut self.disk, &map)?;
+        let taken = self.disk.taken;
+        let free = match self.free {
+            Some(free) => free,
+            // Tens of megabytes on a large disk: read once, then every change is counted.
+            None => {
+                let map = bitmap::locate_bitmap_io(&mut self.disk)?;
+                bitmap::count_free_io(&mut self.disk, &map)? as i64 + taken
+            }
+        };
+        self.free = Some(free);
+        let free = (free - taken) as u64;
         let block = v.cluster_size;
         Ok(Info {
             total: v.total_clusters * u64::from(block),
@@ -248,8 +260,12 @@ impl<R: Raw> Volume<R> {
             return Err(Error::invalid(format!("the name '{name}'")));
         }
         let mut path = format!("/{name}");
-        let mut at = folder;
+        let (mut at, mut steps) = (folder, 0);
         while at != ROOT {
+            if steps > self.items.len() {
+                return Err(Error::io("folders inside each other"));
+            }
+            steps += 1;
             let (up, own) = self.place(at)?;
             path = format!("/{own}{path}");
             at = *up;
@@ -263,13 +279,30 @@ impl<R: Raw> Volume<R> {
             .ok_or_else(|| Error::not_found(format!("item {id:#x} was not looked up")))
     }
 
+    /// The name as it lies in the folder: another system may have left characters there that we
+    /// write otherwise.
+    fn name_there(&mut self, folder: Id, name: &str) -> Result<String> {
+        let ours = to_disk(name);
+        let other = ours != name && self.find_path(&self.path(folder, name)?).is_ok();
+        Ok(if other { name.into() } else { ours })
+    }
+
+    /// The name for something new.
+    pub(crate) fn new_name(&mut self, folder: Id, name: &str) -> Result<String> {
+        let ours = to_disk(name);
+        if self.name_there(folder, name)? != ours {
+            return Err(Error::exists(format!("'{name}'")));
+        }
+        Ok(ours)
+    }
+
     fn find_path(&mut self, path: &str) -> Result<Id> {
         let record = read::resolve_path(&mut self.disk, path)?;
         id_of(&mut self.disk, record)
     }
 
     pub fn find(&mut self, folder: Id, name: &str) -> Result<Id> {
-        let name = to_disk(name);
+        let name = self.name_there(folder, name)?;
         let id = self.find_path(&self.path(folder, &name)?)?;
         self.items.insert(id, (folder, name));
         Ok(id)
@@ -330,7 +363,7 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn create(&mut self, folder: Id, name: &str, is_folder: bool) -> Result<Id> {
-        let name = to_disk(name);
+        let name = self.new_name(folder, name)?;
         let path = self.path(folder, &name)?;
         let parent = &path[..path.len() - name.len()];
         let make = if is_folder {
@@ -343,7 +376,8 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
-        let path = self.path(folder, &to_disk(name))?;
+        let name = self.name_there(folder, name)?;
+        let path = self.path(folder, &name)?;
         let id = self.find_path(&path)?;
         self.change(|d| remove(d, &path))?;
         self.forget(id);
@@ -380,10 +414,12 @@ impl<R: Raw> Volume<R> {
 
     /// Rename or move. With `replace`, a file or an empty folder in the way is replaced.
     pub fn rename(&mut self, folder: Id, name: &str, to: Id, new: &str, replace: bool) -> Result<()> {
-        let (name, new) = (&to_disk(name), &to_disk(new)[..]);
+        let (name, there) = (&self.name_there(folder, name)?, self.name_there(to, new)?);
+        let new = &to_disk(new)[..];
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
+        let there = self.path(to, &there)?;
         let id = self.find_path(&from)?;
-        let gone = match self.find_path(&dest) {
+        let gone = match self.find_path(&there) {
             Ok(there) if there != id => Some(there),
             // Another name of the same file: nothing to do. The same name in other letters is new.
             Ok(_) if from == dest || from.to_lowercase() != dest.to_lowercase() => return Ok(()),
@@ -415,7 +451,7 @@ impl<R: Raw> Volume<R> {
                 return go(d, &from, new);
             }
             go(d, &from, &aside)?;
-            remove(d, &dest)?;
+            remove(d, &there)?;
             write::rename_io(d, &format!("{parent}{aside}"), new)
         })?;
         self.items.insert(id, (to, new.to_string()));
@@ -427,7 +463,7 @@ impl<R: Raw> Volume<R> {
     }
 
     pub fn link(&mut self, folder: Id, name: &str, to: Id, new: &str) -> Result<()> {
-        let (name, new) = (&to_disk(name), &to_disk(new)[..]);
+        let (name, new) = (&self.name_there(folder, name)?, &self.new_name(to, new)?[..]);
         let (from, dest) = (self.path(folder, name)?, self.path(to, new)?);
         self.change(|d| write::link_io(d, &from, &dest[..dest.len() - new.len()], new))
     }
