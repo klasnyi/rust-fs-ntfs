@@ -20,3 +20,7 @@ libc = "0.2"
 [profile.release]
 lto = true
 codegen-units = 1
+
+# The runs with random operations take a minute instead of ten; overflow checks and assertions stay on.
+[profile.test]
+opt-level = 2
