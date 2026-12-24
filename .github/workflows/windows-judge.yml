@@ -1,0 +1,55 @@
+# Windows formats a disk, this branch writes to it, chkdsk and Windows' own driver judge it.
+name: windows-judge
+on:
+  push:
+    branches: [diski]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-judge-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUTF8: "1"
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo build --release --features cli --locked --bin rust-fs-ntfs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: target/release/rust-fs-ntfs.exe
+          retention-days: 7
+  judge:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: damage, cluster: 4096 }
+          - { scenario: tree, cluster: 4096 }
+          - { scenario: tree, cluster: 65536 }
+          - { scenario: ops, cluster: 4096 }
+          - { scenario: ops, cluster: 65536 }
+          - { scenario: folder, cluster: 4096 }
+          - { scenario: many, cluster: 4096 }
+          - { scenario: photos, cluster: 4096 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: judge
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+      - run: python judge/judge.py rust-fs-ntfs.exe ${{ matrix.scenario }} ${{ matrix.cluster }}
