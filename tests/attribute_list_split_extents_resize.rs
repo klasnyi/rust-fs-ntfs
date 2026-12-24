@@ -305,7 +305,8 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let short = 2 * cluster - 9;
     write::truncate_io(&mut io, "/f", short as u64)
         .unwrap_or_else(|e| panic!("truncate /f to {short}: {e}"));
-    io.sync_now(404);
+    // One fewer than before: the file table and folders grow in larger pieces, so there are fewer allocations.
+    io.sync_now(403);
     drop(io);
     expected.truncate(short);
     let extents = file_is_true(&img, rec, &expected, "cutting it short");
@@ -316,7 +317,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let long = 300 * cluster;
     write::truncate_io(&mut io, "/f", long as u64)
         .unwrap_or_else(|e| panic!("extend /f to {long}: {e}"));
-    io.sync_now(22);
+    io.sync_now(19);
     drop(io);
     expected.resize(long, 0);
     file_is_true(&img, rec, &expected, "extending it");

@@ -307,7 +307,8 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     // Grown past its end.
     expected.resize(expected.len() + cluster, 0);
     expected.extend_from_slice(&vec![0x7Eu8; 9 * cluster]);
-    rewrite(&img, &expected, "growing it", 807);
+    // One fewer than before: the file table and folders grow in larger pieces, so there are fewer allocations.
+    rewrite(&img, &expected, "growing it", 806);
     let extents = stream_is_true(&img, rec, &expected, "growing it");
     assert!(
         extents > 1,
@@ -317,23 +318,23 @@ fn a_split_named_stream_keeps_its_extents_true_through_rewrites() {
     // Changed inside.
     let at = 150 * cluster + 7;
     expected[at..at + 3 * cluster].fill(0xA5);
-    rewrite(&img, &expected, "a change inside it", 808);
+    rewrite(&img, &expected, "a change inside it", 807);
     stream_is_true(&img, rec, &expected, "a change inside it");
 
     // Rewritten whole at the same length.
     expected = expected.iter().map(|b| b ^ 0x5A).collect();
-    rewrite(&img, &expected, "a rewrite", 808);
+    rewrite(&img, &expected, "a rewrite", 807);
     stream_is_true(&img, rec, &expected, "a rewrite");
 
     // Cut short to two clusters: one extent, the rest gone with their
     // entries.
     expected.truncate(2 * cluster - 9);
-    rewrite(&img, &expected, "cutting it short", 408);
+    rewrite(&img, &expected, "cutting it short", 407);
     let extents = stream_is_true(&img, rec, &expected, "cutting it short");
     assert_eq!(extents, 1, "a two-cluster stream is in {extents} extents");
 
     // Extended again with zeros.
     expected.resize(300 * cluster, 0);
-    rewrite(&img, &expected, "extending it", 21);
+    rewrite(&img, &expected, "extending it", 18);
     stream_is_true(&img, rec, &expected, "extending it");
 }
