@@ -121,7 +121,7 @@ fn only_a_disk_is_formatted_from_swift() {
     let file = std::fs::File::options().read(true).write(true).open(&path).unwrap();
     let mut why = [0 as std::ffi::c_char; 200];
     let done = unsafe {
-        ntfs_layer::device::disks_format_ntfs(file.as_raw_fd(), 64 << 20, 512, c"A".as_ptr(), why.as_mut_ptr(), 200)
+        ntfs_layer::device::disks_format_ntfs(file.as_raw_fd(), 0, 64 << 20, 512, c"A".as_ptr(), why.as_mut_ptr(), 200)
     };
     let left = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
