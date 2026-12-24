@@ -19,9 +19,11 @@
 //!
 //! An operation the engine could not finish is undone here whole, as if it never started.
 
-use crate::journal::{check, Change, Journal, ANY};
+use crate::journal::Journal;
 use fs_ntfs::block_io::BlockIo;
 use std::collections::{BTreeMap, HashMap};
+
+mod commit;
 
 /// Whole-sector access to the partition: FSKit's resource, a file descriptor or a test recorder.
 pub trait Raw: Send {
@@ -211,171 +213,6 @@ impl<R: Raw> Disk<R> {
     pub fn is_full(&self) -> bool {
         let room = self.journal.as_ref().map_or(usize::MAX, |j| j.room() / 4 * 3);
         self.waiting.len() * self.sector >= WAITING_LIMIT || self.changes >= room
-    }
-
-    /// Everything the engine changed is on the disk when this returns. After an error it all
-    /// still waits: the disk may hold a part of it, and every step can be repeated.
-    pub fn commit(&mut self) -> Result<(), String> {
-        let mut waiting = std::mem::take(&mut self.waiting);
-        let done = self.write_out(&mut waiting);
-        match done {
-            Ok(()) => self.changes = 0,
-            Err(_) => {
-                self.changes = waiting.values().filter(|w| w.step != Step::Content).count();
-                self.waiting = waiting;
-                // Some of it may be there: a barrier comes before the journal is written again.
-                self.unordered = true;
-            }
-        }
-        done
-    }
-
-    /// Whether the cluster at `at` was in use before these changes, and whether it is after them.
-    fn in_use(&mut self, at: u64, waiting: &BTreeMap<u64, Waiting>) -> Result<(bool, bool), String> {
-        let bit = at / self.map.cluster;
-        let mut byte = bit / 8;
-        for i in 0..self.map.clusters.len() {
-            let (from, to) = self.map.clusters[i];
-            if byte >= to - from {
-                byte -= to - from;
-                continue;
-            }
-            let place = from + byte;
-            let sector = place / self.sector as u64 * self.sector as u64;
-            let skip = (place - sector) as usize;
-            let (was, is) = match waiting.get(&sector) {
-                Some(w) if w.step == Step::Bits => (w.was[skip], w.data[skip]),
-                _ => {
-                    let mut b = [0];
-                    self.read_on_disk(place, &mut b)?;
-                    (b[0], b[0])
-                }
-            };
-            return Ok((was >> (bit % 8) & 1 == 1, is >> (bit % 8) & 1 == 1));
-        }
-        Ok((true, true))
-    }
-
-    /// Tells content of places used before from the rest, and drops what lies in places given
-    /// back: nothing will lead there. Places marked free all along are not in the journal, for
-    /// something else may be written there before the next record.
-    fn sort_out(&mut self, waiting: &mut BTreeMap<u64, Waiting>) -> Result<(), String> {
-        if self.map.clusters.is_empty() {
-            return Ok(());
-        }
-        let (mut cluster, mut used) = (u64::MAX, (true, true));
-        let all: Vec<u64> = waiting
-            .iter()
-            .filter(|(_, w)| w.step != Step::Bits)
-            .map(|(&at, _)| at)
-            .collect();
-        for at in all {
-            if at / self.map.cluster != cluster {
-                cluster = at / self.map.cluster;
-                used = self.in_use(at, waiting)?;
-            }
-            let w = waiting.get_mut(&at).expect("just listed");
-            match used {
-                (true, false) => drop(waiting.remove(&at)),
-                (false, false) => w.step = Step::Content,
-                (true, true) if w.step == Step::Content => w.step = Step::Again,
-                _ => {}
-            }
-        }
-        // Content in a used place may stay out of a journal too short for it: then it is on the
-        // disk before the journal tells of the files it belongs to.
-        let room = self.journal.as_ref().map_or(0, Journal::room);
-        if waiting.values().filter(|w| w.step != Step::Content).count() > room {
-            let again = waiting.values_mut().filter(|w| w.step == Step::Again);
-            again.for_each(|w| w.step = Step::Content);
-        }
-        Ok(())
-    }
-
-    /// Content first is in its place, now everything else is written down.
-    fn write_down(&mut self, waiting: &BTreeMap<u64, Waiting>) -> Result<(), String> {
-        let Some(mut journal) = self.journal.take() else {
-            return Ok(());
-        };
-        let mut done = Ok(());
-        let count = waiting.values().filter(|w| w.step != Step::Content).count();
-        if count > journal.room() {
-            done = journal.erase(&mut self.raw);
-        } else if count > 0 {
-            let mut changes = Vec::new();
-            for (&at, w) in waiting.iter().filter(|(_, w)| w.step != Step::Content) {
-                // Large content goes past the queue and may be there before the next record.
-                let mut before = ANY;
-                if w.step != Step::Again {
-                    let mut old = vec![0; self.sector];
-                    self.read_disk(at, &mut old)?;
-                    // The bits taken into use are there before the ones given back are cleared.
-                    let between = w.was.iter().zip(&w.data).map(|(o, n)| o | n).collect::<Vec<_>>();
-                    before = [check(&old), check(&between)];
-                }
-                changes.push(Change {
-                    at,
-                    new: w.data.clone(),
-                    before,
-                });
-            }
-            done = journal.write(&mut self.raw, &changes).and_then(|()| self.raw.barrier());
-        }
-        self.journal = Some(journal);
-        done
-    }
-
-    /// Changes found in the journal after a power cut wait again; `commit` finishes them.
-    pub fn take_up(&mut self, changes: Vec<Change>) {
-        for c in changes {
-            let step = Step::Again;
-            self.wait(
-                c.at,
-                Some(Waiting {
-                    step,
-                    data: c.new,
-                    was: Vec::new(),
-                }),
-            );
-        }
-    }
-
-    fn write_out(&mut self, waiting: &mut BTreeMap<u64, Waiting>) -> Result<(), String> {
-        self.sort_out(waiting)?;
-        let waiting = &*waiting;
-        for step in ORDER {
-            if step == Step::Again {
-                self.write_down(waiting)?;
-            }
-            let mut run: Vec<u8> = Vec::new();
-            let (mut start, mut wrote) = (0, false);
-            for (&at, w) in waiting {
-                let mut data = std::borrow::Cow::Borrowed(&w.data);
-                match (w.step, step) {
-                    (Step::Bits, Step::Again) => data.to_mut().iter_mut().zip(&w.was).for_each(|(n, o)| *n |= o),
-                    (Step::Bits, Step::Bits) if w.was.iter().zip(&w.data).all(|(o, n)| o & !n == 0) => continue,
-                    (a, b) if a == b => {}
-                    _ => continue,
-                }
-                if !run.is_empty() && (at != start + run.len() as u64 || run.len() >= WRITE_LIMIT) {
-                    self.write_disk(start, &run)?;
-                    run.clear();
-                }
-                if run.is_empty() {
-                    start = at;
-                }
-                run.extend_from_slice(&data);
-                wrote = true;
-            }
-            if wrote {
-                self.write_disk(start, &run)?;
-            }
-            if wrote || (step == Step::Content && self.unordered) {
-                self.raw.barrier()?;
-                self.unordered = false;
-            }
-        }
-        Ok(())
     }
 
     /// The sector as the engine left it: waiting here or read from the disk.
