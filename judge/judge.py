@@ -198,6 +198,16 @@ def s_format(w):
     s_ops(w)
 
 
+def s_logbody(w):
+    """Our own data lie in the log of Windows, past its two first pages."""
+    s_tree(w)
+
+
+def s_loghead(w):
+    """The same, and the first pages say that the log is empty."""
+    s_tree(w)
+
+
 def s_photos(w):
     """The disk is nearly full, so the film gets the holes that the deleted photos left."""
     w.put(files('p', [R.randrange(100_000, 500_000) for _ in range(1500)], 'IMG_{:04}.jpg'), 'Фото')
@@ -277,6 +287,24 @@ def names(off, *records):
             print(f'  record {n:X}: links {struct.unpack("<H", q[18:20])[0]}, in use {q[22] & 1}, names {out}')
 
 
+def use_log(off, head):
+    """Fills the log of Windows with other data: all of it but the first 16 KB, as a journal of ours would."""
+    with open(IMG, 'r+b') as f:
+        f.seek(off); b = f.read(512)
+        cluster = struct.unpack('<H', b[11:13])[0] * b[13]
+        f.seek(off + struct.unpack('<Q', b[48:56])[0] * cluster + 2 * 1024); q = f.read(1024)
+        at = struct.unpack('<H', q[20:22])[0]
+        while q[at:at + 4] != b'\x80\0\0\0': at += struct.unpack('<I', q[at + 4:at + 8])[0]
+        m = q[at + struct.unpack('<H', q[at + 32:at + 34])[0]:]
+        n, k = m[0] & 15, m[0] >> 4
+        length, start = int.from_bytes(m[1:1 + n], 'little'), int.from_bytes(m[1 + n:1 + n + k], 'little')
+        assert m[1 + n + k] == 0, 'the log is in several pieces'
+        f.seek(off + start * cluster); print('the log:', length * cluster, 'bytes, starts with', f.read(4))
+        f.seek(off + start * cluster)
+        if head: f.write(b'\xff' * 16384)
+        f.seek(off + start * cluster + 16384); f.write(R.randbytes(length * cluster - 16384))
+
+
 def break_disk(off):
     with open(IMG, 'r+b') as f:
         f.seek(off); b = f.read(512)
@@ -295,9 +323,10 @@ def s_cut(w):
     for i in range(15): w.rm(f'Новое/новый {i:03}.bin')
     more = files('more', [100] * 120, 'Из Windows {:03} и ещё один.bin')
     for f in sorted(os.listdir(more)): w('put', os.path.join(more, f), '/Windows/' + f)
-    w.gone |= set(tree(more).values())
+    w.model |= want(more, 'Windows')
     for k in names[100:200]: w.mv(k, 'Папка/' + k[8:])
     w('mv', '/Новое', '/Папка/Внутри')
+    for k in [k for k in w.model if k.startswith('Новое/')]: w.model['Папка/Внутри/' + k[6:]] = w.model.pop(k)
 
 
 def s_cutpieces(w):
@@ -381,6 +410,7 @@ def main(stand, name, cluster='4096'):
     refused, m = w.run(stand), w.model
     if name == 'short': names(off, 0x27, 0x3B, 0x50)
     if name == 'damage': break_disk(off)
+    if name.startswith('log'): use_log(off, name == 'loghead')
 
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)
