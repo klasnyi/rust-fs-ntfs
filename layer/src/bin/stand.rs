@@ -4,7 +4,8 @@
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
 //! `--every N` sends the changes to the disk after every N operations, as time does in real work.
-//! `--device SIZE`: the image is a partition of a real disk, SIZE bytes long.
+//! `--device SIZE`: the image is a partition of a real disk, SIZE bytes long; `fd:N` in place of
+//! its path is a descriptor the caller has opened, as opening `/dev/fd/N` checks the rights again.
 //! A script has one operation per line, fields split by tabs:
 //!   mkdir P | put LOCAL P | tree LOCAL P | patch P OFFSET LOCAL | cut P SIZE | rm P | mv A B | link A B
 //! `states` cuts the run at every barrier, keeps a random part of the writes after it, as a power
@@ -64,11 +65,18 @@ struct Image {
 
 impl Image {
     fn open(path: &str, offset: u64, write: bool, device: Option<u64>) -> Res<(Self, u64)> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(path)
-            .map_err(err(path))?;
+        let file = match path.strip_prefix("fd:") {
+            #[cfg(unix)]
+            Some(n) => {
+                let n = n.parse().map_err(|e| format!("{path}: {e}"))?;
+                unsafe { std::os::fd::FromRawFd::from_raw_fd(n) }
+            }
+            _ => OpenOptions::new()
+                .read(true)
+                .write(write)
+                .open(path)
+                .map_err(err(path))?,
+        };
         let size = match device {
             Some(size) => size,
             None => (file.metadata().map_err(err(path))?.len() - offset) / SECTOR * SECTOR,
