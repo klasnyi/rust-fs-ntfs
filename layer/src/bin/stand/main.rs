@@ -28,6 +28,7 @@ use std::io::{BufWriter, Read, Write};
 use std::time::Instant;
 
 type Res<T> = Result<T, String>;
+/// The smallest a disk may have.
 const SECTOR: u64 = 512;
 
 fn err(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
@@ -59,6 +60,8 @@ impl FileExt for File {
 struct Image {
     file: File,
     offset: u64,
+    /// As the volume there says.
+    sector: u64,
     sync: String,
     log: Option<BufWriter<File>>,
     device: bool,
@@ -81,14 +84,18 @@ impl Image {
                 .open(path)
                 .map_err(err(path))?,
         };
+        let mut boot = [0; 512];
+        file.read_exact_at(&mut boot, offset).map_err(err(path))?;
+        let sector = u64::from(u16::from_le_bytes([boot[11], boot[12]])).max(SECTOR);
         let size = match device {
             Some(size) => size,
-            None => (file.metadata().map_err(err(path))?.len() - offset) / SECTOR * SECTOR,
+            None => (file.metadata().map_err(err(path))?.len() - offset) / sector * sector,
         };
         Ok((
             Image {
                 file,
                 offset,
+                sector,
                 sync: "none".into(),
                 log: None,
                 device: device.is_some(),
@@ -118,6 +125,9 @@ impl Raw for Image {
         self.file.read_exact_at(buf, self.offset + offset).map_err(err("read"))
     }
     fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
+        if offset % self.sector != 0 || buf.len() as u64 % self.sector != 0 {
+            return Err(format!("{} bytes at {offset} are not whole sectors", buf.len()));
+        }
         self.note(b'W', offset, buf)?;
         self.writes += 1;
         self.bytes += buf.len() as u64;
@@ -331,7 +341,8 @@ fn run(
     if let Some(l) = log {
         raw.log = Some(BufWriter::new(File::create(l).map_err(err(l))?));
     }
-    let v = Volume::open(Disk::new(raw, size, SECTOR as u32)?, true).map_err(|e| format!("not opened: {e}"))?;
+    let sector = raw.sector as u32;
+    let v = Volume::open(Disk::new(raw, size, sector)?, true).map_err(|e| format!("not opened: {e}"))?;
     let mut f = Finder {
         v,
         seen: HashMap::new(),
@@ -380,14 +391,16 @@ fn main() {
             opt("--device", 1).map(|s| s.parse().unwrap()),
         ),
         ["open", image, offset] => Image::open(image, offset.parse().unwrap(), true, None).and_then(|(raw, size)| {
-            let v = Volume::open(Disk::new(raw, size, SECTOR as u32)?, true);
+            let sector = raw.sector as u32;
+            let v = Volume::open(Disk::new(raw, size, sector)?, true);
             let done = v.map_err(|e| e.to_string())?.close();
             done.map(|()| 0).map_err(|e| e.to_string())
         }),
         ["format", image, offset, size, label] => {
             Image::open(image, offset.parse().unwrap(), true, Some(size.parse().unwrap())).and_then(
                 |(mut raw, size)| {
-                    raw.device = false;
+                    // What lies there now says nothing of the new volume.
+                    (raw.device, raw.sector) = (false, SECTOR);
                     ntfs_layer::format::format(raw, size, SECTOR as u32, label).map_err(|e| e.to_string())?;
                     Ok(0)
                 },

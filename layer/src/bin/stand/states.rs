@@ -14,6 +14,7 @@ struct Cut<'a> {
     file: &'a File,
     offset: u64,
     size: u64,
+    sector: u64,
     kept: &'a HashMap<u64, Vec<u8>>,
     last: HashMap<u64, Vec<u8>>,
 }
@@ -63,8 +64,8 @@ impl Raw for Again<'_> {
 
 /// What is wrong with the disk once the program has opened it for writing and closed it again.
 fn reopened(cut: Cut, before: &BTreeMap<String, u64>, untouched: &HashMap<u64, u64>, look: bool) -> Res<()> {
-    let size = cut.size;
-    let disk = |raw| Disk::new(raw, size, SECTOR as u32);
+    let (size, sector) = (cut.size, cut.sector as u32);
+    let disk = |raw| Disk::new(raw, size, sector);
     let mut v = Volume::open(disk(Again(cut))?, true).map_err(|e| format!("not opened: {e}"))?;
     let name = "после обрыва.txt";
     let id = v.create(ROOT, name, false).map_err(|e| format!("not written: {e}"))?;
@@ -242,6 +243,7 @@ pub fn states(
         file: &raw.file,
         offset,
         size,
+        sector: raw.sector,
         kept: &empty,
         last: HashMap::new(),
     };
@@ -289,6 +291,7 @@ pub fn states(
             file: &raw.file,
             offset,
             size,
+            sector: raw.sector,
             kept: &kept,
             last,
         };

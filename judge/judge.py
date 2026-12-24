@@ -3,7 +3,7 @@
 Windows makes the disk and puts files on it, the engine changes it, then two judges that
 are not us look at the result: chkdsk, and every file's SHA-256 read by Windows' own driver.
 
-Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go]
+Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go] [sector size]
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
 something. 2: damage. 3: the judge itself failed. The last line says which.
 """
@@ -11,6 +11,7 @@ import hashlib, os, random, re, shutil, struct, subprocess as sp, sys
 
 W = os.path.join(os.environ.get('RUNNER_TEMP', 'C:\\'), 'judge')
 IMG, SRC = os.path.join(W, 'disk.vhd'), os.path.join(W, 'src')
+SECTOR = 512
 R = random.Random(20261224)
 
 
@@ -76,7 +77,8 @@ def new_disk(cluster, mb, count=60, largest=200_000, short=False, stand=None):
     """Windows formats the disk, or `stand` does over what Windows made, and Windows writes the first files."""
     shutil.rmtree(W, ignore_errors=True)
     os.makedirs(SRC)
-    diskpart(f'create vdisk file="{IMG}" maximum={mb} type=fixed', f'select vdisk file="{IMG}"', 'attach vdisk',
+    if SECTOR != 512: create_vhdx(mb)
+    diskpart(*[f'create vdisk file="{IMG}" maximum={mb} type=fixed'] * (SECTOR == 512), f'select vdisk file="{IMG}"', 'attach vdisk',
              'convert mbr', 'create partition primary', f'format fs={'exfat' if stand else 'ntfs'} unit={cluster} label=JUDGE quick', 'assign')
     detach()
     if stand:
@@ -87,9 +89,37 @@ def new_disk(cluster, mb, count=60, largest=200_000, short=False, stand=None):
     if short: assert run('fsutil', '8dot3name', 'set', v, '0').returncode == 0, 'short names'
     shutil.copytree(files('win', [R.randrange(largest) for _ in range(count)], 'Из Windows {:03}.bin'), v + '\\Windows')
     detach()
+    base = 0 if SECTOR == 512 else first_block()
     with open(IMG, 'rb') as f:
-        mbr = f.read(512)
-    return struct.unpack('<I', mbr[454:458])[0] * 512
+        f.seek(base); mbr = f.read(512)
+        off = base + struct.unpack('<I', mbr[454:458])[0] * SECTOR
+        f.seek(off); boot = f.read(16)
+    assert boot[3:7] == b'NTFS' and struct.unpack('<H', boot[11:13])[0] == SECTOR, f'not the disk we asked for: {boot}'
+    return off
+
+
+def create_vhdx(mb):
+    """A disk with sectors of another size; diskpart cannot make one. The parameters are CREATE_VIRTUAL_DISK_PARAMETERS of version 2."""
+    import ctypes, uuid
+    kind = struct.pack('<I16s', 3, uuid.UUID('EC984AEC-A0F9-47e9-901F-71415A66345B').bytes_le)  # VHDX, by Microsoft
+    how = struct.pack('<I20xQIII', 2, mb << 20, 0, SECTOR, SECTOR).ljust(256, b'\0')
+    handle = ctypes.c_void_p()
+    r = ctypes.windll.virtdisk.CreateVirtualDisk(kind, IMG, 0, None, 1, 0, how, None, ctypes.byref(handle))  # 1: all the space at once
+    assert r == 0, f'CreateVirtualDisk: {r}'
+    ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def first_block():
+    """Where in the file of a VHDX the disk itself lies, all of it in a row."""
+    import uuid
+    with open(IMG, 'rb') as f:
+        f.seek(192 << 10); regions = f.read(1 << 16)
+        i = regions.index(uuid.UUID('2DC27766-F623-4200-9D64-115E9BFD4A08').bytes_le)
+        f.seek(struct.unpack('<Q', regions[i + 16:i + 24])[0])
+        blocks = [x[0] for x in struct.iter_unpack('<Q', f.read(4096)) if x[0] & 7 == 6]
+    step = {b - a for a, b in zip(blocks, blocks[1:])}
+    assert blocks and len(step) < 2, f'the disk is in several pieces: {step}'
+    return blocks[0] >> 20 << 20
 
 
 class Work:
@@ -254,6 +284,7 @@ def s_packed(w):
         return b''.join(parts)[:n]
     kinds = {'Сжатые': 0x800, 'С дырами': 0x200, 'Шифр': 0x4000, 'Как программы': 0}
     v = attach('ReadWrite')
+    print('the filter of such programs:', run('fltmc', 'attach', 'wof', v).stdout.strip())
     for kind, flag in kinds.items():
         d = f'{v}\\{kind}'; os.mkdir(d)
         for how in {'Сжатые': [('compact', '/c', d)], 'Шифр': [('cipher', '/e', d)]}.get(kind, []):
@@ -271,8 +302,15 @@ def s_packed(w):
             if kind == 'Как программы': r = run('compact', '/c', '/exe:lzx', p); assert not r.returncode, r.stdout + r.stderr
             assert os.stat(p).st_file_attributes & flag == flag, f'{kind} {i}: not as asked'
             w.model[f'{kind}/{i:02}.bin'] = hashlib.sha256(b).hexdigest()
-        print(kind, '- on the disk', sum(on_disk(f'{d}\\{i:02}.bin') for i in range(14)), 'of', sum(os.path.getsize(f'{d}\\{i:02}.bin') for i in range(14)))
         shutil.copytree(d, os.path.join(SRC, kind))
+    detach()
+    # Only now all of it is on the disk, as Windows keeps it.
+    v = attach('ReadOnly')
+    for kind in kinds:
+        all = [f'{v}\\{kind}\\{i:02}.bin' for i in range(14)]
+        took, size = sum(map(on_disk, all)), sum(map(os.path.getsize, all))
+        print(kind, '- on the disk', took, 'of', size)
+        assert took < size * 0.9 or kind == 'Шифр', 'nothing to judge: the files lie there as plain ones'
     detach()
     w.old = set(w.model.values())
     bit = os.path.join(files('bit', [90_000], '{}'), '0')
@@ -538,8 +576,10 @@ def cut(stand, name, every):
 MB = {'photos': 520, 'pieces': 100, 'large': 3000, 'many': 300, 'folder': 200}
 
 
-def main(stand, name, cluster='4096'):
-    stand = os.path.abspath(stand)
+def main(stand, name, cluster='4096', sector='512'):
+    global IMG, SECTOR
+    stand, SECTOR = os.path.abspath(stand), int(sector)
+    if SECTOR != 512: IMG += 'x'
     if name.startswith('cut'):
         return cut(stand, name, cluster)
     off = new_disk(cluster, MB.get(name, 400) + (700 if name == 'folder' and cluster != '4096' else 0), short=name == 'short', stand=stand if name == 'format' else None)

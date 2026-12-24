@@ -42,6 +42,7 @@ jobs:
           - { scenario: tree, cluster: 65536 }
           - { scenario: ops, cluster: 4096 }
           - { scenario: ops, cluster: 65536 }
+          - { scenario: ops, cluster: 4096, sector: 4096 }
           - { scenario: short, cluster: 4096 }
           - { scenario: folder, cluster: 4096 }
           - { scenario: folder, cluster: 65536 }
@@ -59,6 +60,7 @@ jobs:
           - { scenario: cut, cluster: 1 }
           - { scenario: cut, cluster: 10 }
           - { scenario: cut, cluster: 100 }
+          - { scenario: cut, cluster: 10, sector: 4096 }
           - { scenario: cut512, cluster: 1 }
           - { scenario: cut512, cluster: 10 }
           - { scenario: cut512, cluster: 100 }
@@ -69,4 +71,4 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: engine
-      - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }}
+      - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }} ${{ matrix.sector }}
