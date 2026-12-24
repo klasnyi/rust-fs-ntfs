@@ -3082,7 +3082,8 @@ struct IndexBlockAllocator {
     ia: idx_block::IndexAllocation,
     /// The index's name: `$I30`, `$R`, `$O`.
     index: String,
-    clusters: u64,
+    /// How much the VCN of a block is past that of the block before it.
+    step: u64,
     volume_bitmap: crate::bitmap::BitmapLocation,
     /// A non-resident `$Bitmap`, whose value is written to its clusters.
     nonresident_bitmap: Option<NonresidentIndexBitmap>,
@@ -3102,7 +3103,7 @@ impl IndexBlockAllocator {
         index: &str,
         dry_run: bool,
     ) -> Result<Self, Error> {
-        let clusters = ia.block_size.div_ceil(ia.params.cluster_size);
+        let step = ia.block_size / ia.vcn_unit();
         let bitmap = attr_io::find_attribute(record, AttrType::Bitmap, Some(index))
             .ok_or_else(|| Error::io(format!("$Bitmap:{index} missing")))?;
         let nonresident_bitmap =
@@ -3111,7 +3112,7 @@ impl IndexBlockAllocator {
         Ok(Self {
             ia,
             index: index.to_string(),
-            clusters,
+            step,
             volume_bitmap: crate::bitmap::locate_bitmap_io(io)?,
             nonresident_bitmap,
             original_bitmap,
@@ -3133,23 +3134,20 @@ impl IndexBlockAllocator {
         let mapped_blocks = self.ia.data_length / self.ia.block_size;
         let reused = (0..mapped_blocks).find(|&b| !self.block_in_use(b));
         let block = reused.unwrap_or(mapped_blocks);
-        if block != 0 && self.ia.params.cluster_size > self.ia.block_size {
-            return Err(Error::refused(
-                "growing an index whose blocks are smaller than the volume's clusters is not \
-                 supported (#704)",
-            ));
-        }
+
         let byte = usize::try_from(block / 8).map_err(|_| "index block does not fit usize")?;
-        let vcn = block * self.clusters;
+        let vcn = block * self.step;
         if reused.is_none() {
             let runs_end = self.ia.runs.last().map_or(0, |r| r.starting_vcn + r.length);
-            let block_end = vcn + self.clusters;
+            let size = self.ia.block_size;
+            let clusters = |blocks: u64| (blocks * size).div_ceil(self.ia.params.cluster_size);
+            let block_end = clusters(block + 1);
             if block_end > runs_end {
                 let least = block_end - runs_end;
                 // A quarter more blocks than there are: a folder that took one
                 // block at a time had a run for every block, and its record no
                 // room for the run list after a few thousand names.
-                let need = least.max((mapped_blocks / 4).min(256) * self.clusters);
+                let need = least.max(clusters((mapped_blocks / 4).min(256)));
                 let after = |r: &DataRun| r.lcn.map(|lcn| lcn + r.length);
                 let hint = self
                     .taken
@@ -3232,7 +3230,7 @@ impl IndexBlockAllocator {
     /// Mark the block at `vcn` free again: nothing routes to it any more. It
     /// is reused by a later insert; the bytes in it are never read.
     fn retire(&mut self, vcn: u64) {
-        let block = vcn / self.clusters;
+        let block = vcn / self.step;
         if let Some(byte) = self.ia.bitmap.get_mut((block / 8) as usize) {
             *byte &= !(1u8 << (block % 8));
         }

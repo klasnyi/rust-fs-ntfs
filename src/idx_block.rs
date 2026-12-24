@@ -67,18 +67,6 @@ impl IndexAllocation {
                 .is_some_and(|byte| byte & (1 << (block % 8)) != 0)
     }
 
-    /// Blocks past the first of a volume whose clusters are larger are read
-    /// and not written: Windows has not been shown to accept one.
-    fn refuse_unproven_write(&self, vcn: u64) -> Result<(), Error> {
-        if vcn != 0 && self.params.cluster_size > self.block_size {
-            return Err(Error::refused(format!(
-                "the index block at VCN {vcn} is smaller than the volume's clusters, and \
-                 writing one past the first is not supported (#704)"
-            )));
-        }
-        Ok(())
-    }
-
     /// The VCNs of the allocated blocks that the index's tree reaches from its
     /// root, in ascending order. A block a power cut left allocated but replaced
     /// (a split writes its halves to new blocks and frees the old one last) is
@@ -707,7 +695,6 @@ where
     T: BlockIo + ?Sized,
     F: FnOnce(&mut [u8]) -> Result<(), Error>,
 {
-    ia.refuse_unproven_write(vcn)?;
     let (previous, chunks) = read_raw_indx_block_io(io, ia, vcn)?;
     let mut block = previous.clone();
     apply_fixup_on_read_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;
@@ -768,7 +755,6 @@ pub(crate) fn write_indx_block_io<T: BlockIo + ?Sized>(
             ia.block_size
         )));
     }
-    ia.refuse_unproven_write(vcn)?;
     let chunks = map_indx_block(ia, vcn, io.size())?;
     let mut block = clean.to_vec();
     apply_fixup_on_write_magic(&mut block, ia.params.bytes_per_sector, b"INDX")?;

@@ -270,7 +270,7 @@ def main(stand, name, cluster='4096'):
     stand = os.path.abspath(stand)
     if name.startswith('cut'):
         return cut(stand, name, cluster)
-    off = new_disk(cluster, MB.get(name, 400), short=name == 'short')
+    off = new_disk(cluster, MB.get(name, 400) + (700 if name == 'folder' and cluster != '4096' else 0), short=name == 'short')
     w = Work(off)
     globals()['s_' + name](w)
     refused, m = w.run(stand), w.model
@@ -287,11 +287,11 @@ def main(stand, name, cluster='4096'):
         print('Windows cannot write:', x); got['Windows cannot write'] = '-'
     c2 = run('chkdsk', v, '/f', '/x')
     detach()
-    wrong = [k for k in m if k in got and got[k] != m[k] and m[k]]
     missing = [k for k in m if k not in got]
     # A refused rename or removal leaves the old name: its content is still a content we know.
     known = set(m.values()) | w.old | w.gone if refused else set()
     strange = [k for k in got if k not in m and got[k] not in known]
+    wrong = [k for k in m if k in got and got[k] != m[k] and m[k] and got[k] not in known]
     print(f'files: expected {len(m)}, same {len(m) - len(wrong) - len(missing)}, missing {len(missing)}, different {len(wrong)}, strange {len(strange)}')
     print(' ', missing[:3], wrong[:3], strange[:3])
     print(f'chkdsk: read-only {c1.returncode}, /f {c2.returncode}')
