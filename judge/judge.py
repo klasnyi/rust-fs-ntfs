@@ -336,6 +336,37 @@ def s_cutpieces(w):
         w.model[n] = hashlib.sha256(b).hexdigest()
 
 
+def healed(stand, state, off, old, kept):
+    """The disk comes back to a Mac first: our journal finishes the work, and chkdsk has nothing to repair."""
+    shutil.copy(state, IMG)
+    r = run(stand, 'open', IMG, str(off))
+    v = attach('ReadOnly')
+    c, now = run('chkdsk', v), tree(v + '\\')
+    whole = all(open(os.path.join(v + '\\', k), 'rb').read(len(b)) == b for k, b in kept.items() if k in now) and set(kept) <= set(now)
+    detach()
+    gone = [k for k, h in old.items() if h not in now.values()]
+    good = not r.returncode and not c.returncode and not gone and whole
+    if not good: print(os.path.basename(state), 'after our journal:', r.returncode, r.stderr.strip()[:300], 'chkdsk', c.returncode, 'gone', gone[:3], '\n    ' + problems(c)[:600])
+    return good
+
+
+def left_alone(stand, state, off):
+    """Windows works with the disk before us, and does not check it: what it wrote stays."""
+    shutil.copy(state, IMG)
+    v = attach('ReadWrite')
+    try:
+        for i in range(30): open(f'{v}\\from Windows {i}.txt', 'w').write('x' * 3000)
+    except OSError as x:
+        print(os.path.basename(state), 'Windows cannot write:', x); detach(); return True
+    detach()
+    r = run(stand, 'open', IMG, str(off))
+    v = attach('ReadWrite'); run('chkdsk', v, '/f', '/x')
+    there = sum(os.path.exists(f'{v}\\from Windows {i}.txt') and open(f'{v}\\from Windows {i}.txt').read() == 'x' * 3000 for i in range(30))
+    detach()
+    print(os.path.basename(state), 'Windows first, then we:', 'opened' if not r.returncode else 'refused', f'- files of Windows {there} of 30')
+    return there == 30
+
+
 def cut(stand, name, every):
     """The power goes off in the middle of the work and the disk goes straight to Windows:
     chkdsk must repair it, and every file that was there before must still be somewhere on it.
@@ -367,8 +398,10 @@ def cut(stand, name, every):
     zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name != 'cut512' else [])
     bad += [x for x in r.stdout.splitlines() if x.startswith('states') and not all(z in x for z in zero)]
     known = set(w.model.values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
-    lost = unrepaired = unmarked = garbage = 0
-    for s in sorted(os.listdir(saved)):
+    lost = unrepaired = unmarked = garbage = helpless = trampled = 0
+    for i, s in enumerate(sorted(os.listdir(saved))):
+        if i % 2 == 0: helpless += not healed(stand, os.path.join(saved, s), off, old, kept)
+        if i % 4 == 1: trampled += not left_alone(stand, os.path.join(saved, s), off)
         shutil.move(os.path.join(saved, s), IMG)
         v = attach('ReadWrite')
         said = run('fsutil', 'dirty', 'query', v)
@@ -392,8 +425,10 @@ def cut(stand, name, every):
         print(f'{s}: {'marked' if marked else 'NOT marked'}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
         if gone or strange or bare: print('   ', (said.stdout + said.stderr).strip(), '\n    ' + '\n    '.join(text.splitlines()[:8]))
     print(f'VERDICT: old files gone in {lost} states, files with garbage in {garbage}, not repaired {unrepaired}, damaged and not marked {unmarked}')
+    print(f'after our journal: not whole for Windows {helpless}, changes of Windows lost {trampled}')
+    if helpless or trampled: print('VERDICT: DAMAGE by our journal')
     if bad: print('VERDICT: DAMAGE seen by the stand', bad)
-    return 2 if bad or lost or garbage or unrepaired or unmarked else 0
+    return 2 if bad or lost or garbage or unrepaired or unmarked or helpless or trampled else 0
 
 
 MB = {'photos': 520, 'pieces': 100, 'large': 3000, 'many': 300, 'folder': 200}

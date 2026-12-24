@@ -1,7 +1,9 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
-use fs_ntfs::attr_io::AttrType;
+use crate::journal::Journal;
+use fs_ntfs::attr_io::{self, AttrType};
+use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::{Error, Kind};
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read, write};
 use std::collections::HashMap;
@@ -27,20 +29,36 @@ pub struct Info {
 fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
     let clusters = bitmap::locate_bitmap_io(disk)?;
     let records = mft_bitmap::locate_io(disk)?;
-    let size = clusters.params.cluster_size;
-    let mut runs = clusters.runs;
-    if let mft_bitmap::MftBitmapLayout::NonResident { runs: more, .. } = records.layout {
-        runs.extend(more);
+    let cluster = clusters.params.cluster_size;
+    let places = |runs: &[DataRun]| -> Vec<_> {
+        let used = runs.iter().filter_map(|r| r.lcn.map(|l| (l, l + r.length)));
+        used.map(|(a, b)| (a * cluster, b * cluster)).collect()
+    };
+    let mut bitmaps = places(&clusters.runs);
+    if let mft_bitmap::MftBitmapLayout::NonResident { runs, .. } = &records.layout {
+        bitmaps.extend(places(runs));
     }
-    let bitmaps = runs
-        .iter()
-        .filter_map(|r| r.lcn.map(|l| (l * size, (l + r.length) * size)))
-        .collect();
     Ok(Map {
         record_size: clusters.params.file_record_size as usize,
         index_block: clusters.params.index_block_size as usize,
         bitmaps,
+        clusters: places(&clusters.runs),
+        cluster,
     })
+}
+
+/// Our journal inside `$LogFile`, or `None` where the log is not as Windows and we make it.
+fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
+    const LOG: u64 = 2;
+    let (params, record) = mft_io::read_mft_record_io(disk, LOG)?;
+    let Some(data) = attr_io::find_attribute(&record, AttrType::Data, None).filter(|a| !a.is_resident) else {
+        return Ok(None);
+    };
+    let from = data.attr_offset + usize::from(data.non_resident_mapping_pairs_offset.unwrap_or(0));
+    let runs = data_runs::decode_runs(&record[from..data.attr_offset + data.attr_length])?;
+    let place = |r: &DataRun| r.lcn.map(|l| (l * params.cluster_size, r.length * params.cluster_size));
+    let log: Option<Vec<_>> = runs.iter().map(place).collect();
+    Ok(log.and_then(|log| Journal::new(log, disk.sector())))
 }
 
 fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
@@ -75,6 +93,21 @@ impl<R: Raw> Volume<R> {
     /// Refused for writing, with nothing written: a volume not closed properly, by us or by
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
+        let mut journal = journal(&mut disk)?;
+        // A mark that cannot be read was being written when the power went off.
+        if let (Some(j), true) = (&mut journal, fsck::is_dirty_io(&mut disk).unwrap_or(true)) {
+            if let Some(changes) = j.last(&mut disk.raw)? {
+                // Read only, they stay in memory and the disk is left as it is.
+                disk.take_up(changes);
+                if writable {
+                    disk.commit()?;
+                    fsck::clear_dirty_io(&mut disk)?;
+                    disk.commit()?;
+                    j.erase(&mut disk.raw)?;
+                }
+            }
+        }
+        disk.journal = journal;
         read::read_volume_info(&mut disk)?;
         if writable {
             fsck::prepare_rw_mount_io(&mut disk)?;
@@ -90,6 +123,9 @@ impl<R: Raw> Volume<R> {
 
     /// Everything changed so far is on the disk when this returns.
     pub fn sync(&mut self) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
         self.disk.commit().map_err(|e| {
             self.broken = true;
             Error::io(e)
@@ -103,9 +139,20 @@ impl<R: Raw> Volume<R> {
             // Whatever comes next, a new change has to mark the volume again.
             self.marked = false;
             fsck::clear_dirty_io(&mut self.disk)?;
-            self.sync()?;
+            let journal = self.disk.journal.take();
+            let done = self.sync();
+            self.disk.journal = journal;
+            done?;
+            self.forget_journal()?;
         }
         Ok(())
+    }
+
+    fn forget_journal(&mut self) -> Result<()> {
+        match &mut self.disk.journal {
+            Some(j) => Ok(j.erase(&mut self.disk.raw)?),
+            None => Ok(()),
+        }
     }
 
     pub fn info(&mut self) -> Result<Info> {
@@ -128,6 +175,9 @@ impl<R: Raw> Volume<R> {
             return Err(Error::refused("the volume is open for reading only"));
         }
         if !self.marked {
+            // What an earlier program left there must not be taken for ours.
+            self.forget_journal()?;
+            self.disk.map = map(&mut self.disk)?;
             fsck::set_dirty_io(&mut self.disk)?;
             self.sync()?;
             self.marked = true;

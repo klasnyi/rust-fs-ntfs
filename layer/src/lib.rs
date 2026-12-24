@@ -4,4 +4,5 @@
 pub mod device;
 pub mod disk;
 pub mod format;
+pub mod journal;
 pub mod volume;

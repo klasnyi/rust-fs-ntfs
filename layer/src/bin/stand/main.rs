@@ -1,6 +1,7 @@
 //! The test stand: works on an image through the layer, as Finder will, and remembers every write.
 //!
 //!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N] [--device SIZE]
+//!   stand open <image> <offset>      for writing, as after a power cut, and closes
 //!   stand format <image> <offset> <size> <label>
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
@@ -11,17 +12,18 @@
 //!   mkdir P | put LOCAL P | tree LOCAL P | patch P OFFSET LOCAL | cut P SIZE | rm P | mv A B | link A B
 //! `states` cuts the run at every barrier, keeps a random part of the writes after it, as a power
 //! cut does (whole pieces of 4096 bytes, or of 512 on the worst disks), and looks at the disk: which files that the script
-//! does not remove or rename are damaged, what is broken. Of a file that it changes in place, the
+//! does not remove or rename are damaged, what is broken. Then it opens the disk as the program on a
+//! Mac would, with our journal, and wants a whole disk that takes files again. Of a file that it changes in place, the
 //! part before the first change must survive.
 
-use fs_ntfs::block_io::BlockIo;
-use fs_ntfs::fsck::{self, CheckFinding as F};
+mod states;
+
 use fs_ntfs::write::FileTimes;
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::volume::{Volume, ROOT};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::time::Instant;
 
 type Res<T> = Result<T, String>;
@@ -317,315 +319,6 @@ fn run(
     Ok((refused > 0) as i32)
 }
 
-/// The image before the run and, over it, the sectors that had reached the disk by the power cut.
-struct Cut<'a> {
-    file: &'a File,
-    offset: u64,
-    size: u64,
-    kept: &'a HashMap<u64, Vec<u8>>,
-    last: HashMap<u64, Vec<u8>>,
-}
-
-impl BlockIo for Cut<'_> {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
-        self.file
-            .read_exact_at(buf, self.offset + offset)
-            .map_err(err("read"))?;
-        let end = offset + buf.len() as u64;
-        let mut at = offset / SECTOR * SECTOR;
-        while at < end {
-            if let Some(d) = self.last.get(&at).or_else(|| self.kept.get(&at)) {
-                let (a, b) = (at.max(offset), (at + SECTOR).min(end));
-                buf[(a - offset) as usize..(b - offset) as usize]
-                    .copy_from_slice(&d[(a - at) as usize..(b - at) as usize]);
-            }
-            at += SECTOR;
-        }
-        Ok(())
-    }
-    fn write_all_at(&mut self, _: u64, _: &[u8]) -> Res<()> {
-        Err("states are only looked at".into())
-    }
-    fn size(&self) -> u64 {
-        self.size
-    }
-}
-
-type Write1 = (u64, Vec<u8>);
-
-/// The run as parts between barriers.
-fn parts(log: &str) -> Res<Vec<Vec<Write1>>> {
-    let mut f = BufReader::new(File::open(log).map_err(err(log))?);
-    let (mut out, mut k, mut n) = (vec![vec![]], [0; 1], [0; 8]);
-    while f.read(&mut k).map_err(err(log))? == 1 {
-        if k[0] == b'|' {
-            if !out.last().unwrap().is_empty() {
-                out.push(vec![]);
-            }
-            continue;
-        }
-        f.read_exact(&mut n).map_err(err(log))?;
-        let at = u64::from_le_bytes(n);
-        f.read_exact(&mut n).map_err(err(log))?;
-        let mut d = vec![0; u64::from_le_bytes(n) as usize];
-        f.read_exact(&mut d).map_err(err(log))?;
-        out.last_mut().unwrap().push((at, d));
-    }
-    if out.last().unwrap().is_empty() {
-        out.pop();
-    }
-    Ok(out)
-}
-
-/// `keep` decides once for every piece of `tear` bytes.
-fn put_sectors(to: &mut HashMap<u64, Vec<u8>>, (at, data): &Write1, tear: u64, mut keep: impl FnMut() -> bool) {
-    let (mut piece, mut yes) = (u64::MAX, true);
-    for (i, s) in data.chunks(SECTOR as usize).enumerate() {
-        let at = at + i as u64 * SECTOR;
-        if at / tear != piece {
-            piece = at / tear;
-            yes = keep();
-        }
-        if yes {
-            to.insert(at, s.to_vec());
-        }
-    }
-}
-
-/// Every file with a checksum of its content, read by the engine; of the files in `parts` only so
-/// many first bytes.
-fn files<T: BlockIo>(
-    io: &mut T,
-    id: u64,
-    path: &str,
-    parts: &HashMap<&str, u64>,
-    out: &mut BTreeMap<String, u64>,
-) -> Res<()> {
-    use fs_ntfs::{attr_io::AttrType, read};
-    for e in read::read_dir_entries(io, id).map_err(|e| format!("{path}/: {e}"))? {
-        if !read::listed_to_hosts(&e) || e.name == "System Volume Information" {
-            continue;
-        }
-        let p = format!("{path}/{}", e.name);
-        if e.is_dir {
-            files(io, e.record_number, &p, parts, out)?;
-            continue;
-        }
-        let size = read::read_stat(io, e.record_number)
-            .map_err(|x| format!("{p}: {x}"))?
-            .size
-            .min(parts.get(p.as_str()).copied().unwrap_or(u64::MAX));
-        let mut h = std::hash::DefaultHasher::new();
-        let mut at = 0;
-        while at < size {
-            let n = (size - at).min(1 << 20) as usize;
-            let d = read::read_attribute_range(io, e.record_number, AttrType::Data, None, at, n)
-                .map_err(|x| format!("{p}: {x}"))?;
-            if d.is_empty() {
-                return Err(format!("{p}: shorter than its size"));
-            }
-            at += d.len() as u64;
-            std::hash::Hasher::write(&mut h, &d);
-        }
-        out.insert(p, std::hash::Hasher::finish(&h));
-    }
-    Ok(())
-}
-
-/// The records that continue a file and that its list does not name: not yet or not any more.
-fn unnamed(all: &[F]) -> Vec<u64> {
-    let number = |reason: &str| {
-        reason
-            .strip_prefix("extension record ")?
-            .split(' ')
-            .next()?
-            .parse()
-            .ok()
-    };
-    all.iter()
-        .filter_map(|f| match f {
-            F::BadAttributeList { reason, .. } if reason.contains("which no $ATTRIBUTE_LIST entry") => number(reason),
-            _ => None,
-        })
-        .collect()
-}
-
-fn kind(f: &F, unnamed: &[u64]) -> &'static str {
-    match f {
-        F::LeakedClusters { .. } => "harmless: clusters lost until chkdsk",
-        F::FileNameMissingIndexEntry { .. } => "harmless: a record without a name",
-        F::MirrorMismatch { .. } => "mirror differs",
-        F::BadRecord { reason, .. } if reason.contains("marks it in use and its header does not") => {
-            "harmless: a record taken and not used"
-        }
-        F::BadRecord { .. } => "BROKEN record",
-        // Such a record maps the same clusters as the one it takes the place of.
-        F::CrossLinkedClusters { records, .. } if unnamed.contains(&records.0) || unnamed.contains(&records.1) => {
-            "harmless: a part nobody uses"
-        }
-        F::CrossLinkedClusters { .. } => "BROKEN: two owners of clusters",
-        F::ClustersInUseMarkedFree { .. } => "BROKEN: used clusters marked free",
-        F::IndexEntryMissingFileName { .. } => "BROKEN: a name without a file",
-        F::BadRunList { .. } | F::RunOutsideVolume { .. } => "BROKEN run list",
-        // The file no longer has a list; its old part is given back at the last step.
-        F::BadAttributeList { reason, .. }
-            if reason.contains("has no readable base") || reason.contains("which no $ATTRIBUTE_LIST entry") =>
-        {
-            "harmless: a part nobody uses"
-        }
-        F::BadAttributeList { .. } => "BROKEN attribute list",
-        F::DirectoryIndexUnreadable { .. } => "BROKEN folder",
-        F::LinkCountDrift { .. } => "link count differs",
-        _ => "other",
-    }
-}
-
-fn states(
-    image: &str,
-    offset: u64,
-    log: &str,
-    script: &str,
-    seed: u64,
-    tear: u64,
-    save: Option<(&str, usize)>,
-) -> Res<i32> {
-    let (raw, size) = Image::open(image, offset, false, None)?;
-    let parts = parts(log)?;
-    // Files the script itself removes or renames are not "files that must survive".
-    let script = fs::read_to_string(script).map_err(err(script))?;
-    let touched: Vec<&str> = script
-        .lines()
-        .map(|l| l.split('\t').collect::<Vec<_>>())
-        .filter(|a| matches!(a[0], "rm" | "mv"))
-        .flat_map(|a| a[1..].to_vec())
-        .filter(|p| p.starts_with('/'))
-        .collect();
-    let mut untouched = HashMap::<&str, u64>::new();
-    for a in script.lines().map(|l| l.split('\t').collect::<Vec<_>>()) {
-        if let ["patch", p, at, _] | ["cut", p, at] = a[..] {
-            let at: u64 = at.parse().map_err(|e| format!("{at}: {e}"))?;
-            untouched.entry(p).and_modify(|n| *n = at.min(*n)).or_insert(at);
-        }
-    }
-    let empty = HashMap::new();
-    let mut before = BTreeMap::new();
-    files(
-        &mut Cut {
-            file: &raw.file,
-            offset,
-            size,
-            kept: &empty,
-            last: HashMap::new(),
-        },
-        ROOT,
-        "",
-        &untouched,
-        &mut before,
-    )?;
-    before.retain(|k, _| {
-        !touched
-            .iter()
-            .any(|t| k.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/')))
-    });
-    if before.is_empty() || parts.is_empty() {
-        return Err("nothing to look at".into());
-    }
-    println!(
-        "{} parts between barriers, {} files must survive",
-        parts.len(),
-        before.len()
-    );
-
-    let mut x = seed | 1;
-    let mut coin = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x & 1 == 1
-    };
-    let (mut kept, mut seen) = (HashMap::new(), BTreeMap::<&str, (usize, String)>::new());
-    let (mut lost, mut unmarked, mut clean) = (0, 0, 0);
-    let every = parts.len().div_ceil(400);
-    let save_every = save.map(|(_, n)| parts.len().div_ceil(n));
-    for (i, part) in parts.iter().enumerate() {
-        let mut last = HashMap::new();
-        part.iter().for_each(|w| put_sectors(&mut last, w, tear, &mut coin));
-        let mut cut = Cut {
-            file: &raw.file,
-            offset,
-            size,
-            kept: &kept,
-            last,
-        };
-        let report = match fsck::check_io(&mut cut) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                seen.entry("BROKEN: cannot be checked")
-                    .or_insert((0, format!("state {i}: {e}")))
-                    .0 += 1;
-                None
-            }
-        };
-        if let Some(report) = &report {
-            let unnamed = unnamed(&report.findings);
-            for f in &report.findings {
-                let s = seen
-                    .entry(kind(f, &unnamed))
-                    .or_insert((0, format!("state {i}: {f:?}")));
-                s.0 += 1;
-            }
-            clean += report.findings.is_empty() as usize;
-            // The mark itself is two writes; between them only its copy differs.
-            let real = report
-                .findings
-                .iter()
-                .any(|f| !matches!(f, F::MirrorMismatch { record: 3 }));
-            unmarked += (real && !report.dirty) as usize;
-        }
-        if i % every == 0 {
-            let mut now = BTreeMap::new();
-            let r = files(&mut cut, ROOT, "", &untouched, &mut now);
-            let bad: Vec<_> = before
-                .iter()
-                .filter(|(k, v)| now.get(*k) != Some(v))
-                .map(|(k, _)| k)
-                .collect();
-            if !bad.is_empty() {
-                lost += 1;
-                if lost <= 3 {
-                    println!(
-                        "  state {i}: {} old files are damaged, first {} {:?}",
-                        bad.len(),
-                        bad[0],
-                        r.err()
-                    );
-                }
-            }
-        }
-        if let (Some((dir, _)), Some(n)) = (save, save_every) {
-            if i % n == 0 {
-                let to = format!("{dir}/state-{i:05}.img");
-                fs::copy(image, &to).map_err(err(&to))?;
-                let out = OpenOptions::new().write(true).open(&to).map_err(err(&to))?;
-                for (at, d) in kept.iter().chain(&cut.last) {
-                    out.write_all_at(d, offset + at).map_err(err(&to))?;
-                }
-            }
-        }
-        part.iter().for_each(|w| put_sectors(&mut kept, w, tear, || true));
-    }
-    println!(
-        "states {}: clean {clean}, broken and not marked {unmarked}, old files damaged in {lost} of {} looked at",
-        parts.len(),
-        parts.len().div_ceil(every)
-    );
-    for (k, (n, first)) in &seen {
-        println!("  {n:5} {k} — {}", first.chars().take(200).collect::<String>());
-    }
-    let broken = seen.keys().any(|k| k.starts_with("BROKEN"));
-    Ok((lost > 0 || unmarked > 0 || broken) as i32)
-}
-
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -640,6 +333,11 @@ fn main() {
             opt("--every", 1).map_or(usize::MAX, |s| s.parse().unwrap()),
             opt("--device", 1).map(|s| s.parse().unwrap()),
         ),
+        ["open", image, offset] => Image::open(image, offset.parse().unwrap(), true, None).and_then(|(raw, size)| {
+            let v = Volume::open(Disk::new(raw, size, SECTOR as u32)?, true);
+            let done = v.map_err(|e| e.to_string())?.close();
+            done.map(|()| 0).map_err(|e| e.to_string())
+        }),
         ["format", image, offset, size, label] => {
             Image::open(image, offset.parse().unwrap(), true, Some(size.parse().unwrap())).and_then(
                 |(mut raw, size)| {
@@ -652,7 +350,7 @@ fn main() {
         ["states", image, offset, log, script, ..] => {
             let save = opt("--save", 1).map(|d| (d, opt("--save", 2).unwrap().parse().unwrap()));
             let num = |name, or| opt(name, 1).map_or(or, |s| s.parse().unwrap());
-            states(
+            states::states(
                 image,
                 offset.parse().unwrap(),
                 log,

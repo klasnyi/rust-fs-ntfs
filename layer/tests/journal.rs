@@ -1,0 +1,176 @@
+//! The power goes off in the middle of the work, and the disk comes back to us.
+
+use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::fsck;
+use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::format::format;
+use ntfs_layer::volume::{Volume, ROOT};
+use std::sync::{Arc, Mutex};
+
+const SIZE: u64 = 16 << 20;
+/// The first pages of `$LogFile`, by which Windows knows its log.
+const HEAD: usize = 16 << 10;
+
+/// A disk that stops taking writes after so many of them.
+#[derive(Clone)]
+struct Ram(Arc<Mutex<(Vec<u8>, usize)>>);
+
+impl Raw for Ram {
+    fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+        b.copy_from_slice(&self.0.lock().unwrap().0[o as usize..o as usize + b.len()]);
+        Ok(())
+    }
+    fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        s.1 = s.1.checked_sub(1).ok_or("the power is off")?;
+        s.0[o as usize..o as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn disk(data: Vec<u8>, writes: usize) -> Ram {
+    Ram(Arc::new(Mutex::new((data, writes))))
+}
+
+fn open(r: &Ram, writable: bool) -> Result<Volume<Ram>, String> {
+    Volume::open(Disk::new(r.clone(), SIZE, 512)?, writable).map_err(|e| e.to_string())
+}
+
+fn data(r: &Ram) -> Vec<u8> {
+    r.0.lock().unwrap().0.clone()
+}
+
+/// A disk with a hundred files in a folder.
+fn start() -> Vec<u8> {
+    let r = disk(vec![0; SIZE as usize], usize::MAX);
+    format(r.clone(), SIZE, 512, "").unwrap();
+    let mut v = open(&r, true).unwrap();
+    let folder = v.create(ROOT, "папка", true).unwrap();
+    for i in 0..100 {
+        let id = v.create(folder, &format!("прежний файл {i:03}"), false).unwrap();
+        v.write(id, 0, format!("{i}").repeat(500).as_bytes()).unwrap();
+    }
+    v.close().unwrap();
+    data(&r)
+}
+
+/// Enough to split and to join the blocks of the folder; stops where the power does.
+fn work(r: &Ram) -> Result<(), String> {
+    let say = |e: fs_ntfs::error::Error| e.to_string();
+    let mut v = open(r, true)?;
+    let folder = v.find(ROOT, "папка").map_err(say)?;
+    for i in 0..60 {
+        let id = v.create(folder, &format!("новый файл {i:03}"), false).map_err(say)?;
+        v.write(id, 0, &[i as u8; 3000]).map_err(say)?;
+        if i % 2 == 0 {
+            v.remove(folder, &format!("прежний файл {i:03}")).map_err(say)?;
+        }
+        if i % 7 == 0 {
+            v.sync().map_err(say)?;
+        }
+    }
+    v.close().map_err(say)
+}
+
+fn log(r: &Ram) -> usize {
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let (params, record) = fs_ntfs::mft_io::read_mft_record_io(&mut d, 2).unwrap();
+    let a = fs_ntfs::attr_io::find_attribute(&record, fs_ntfs::attr_io::AttrType::Data, None).unwrap();
+    let from = a.attr_offset + a.non_resident_mapping_pairs_offset.unwrap() as usize;
+    let runs = fs_ntfs::data_runs::decode_runs(&record[from..]).unwrap();
+    (runs[0].lcn.unwrap() * params.cluster_size) as usize
+}
+
+/// How many writes the whole work makes, and disks cut at some of them.
+fn cuts() -> impl Iterator<Item = (usize, Ram)> {
+    let before = start();
+    let whole = disk(before.clone(), usize::MAX);
+    work(&whole).unwrap();
+    let writes = usize::MAX - whole.0.lock().unwrap().1;
+    (0..writes).step_by(3).map(move |n| {
+        let r = disk(before.clone(), n);
+        assert!(work(&r).is_err(), "cut at {n} of {writes}");
+        r.0.lock().unwrap().1 = usize::MAX;
+        (n, r)
+    })
+}
+
+#[test]
+fn a_disk_cut_anywhere_opens_whole_and_takes_files_again() {
+    // Every cut there is, on larger work, is looked at by the stand.
+    for (n, r) in cuts().step_by(4) {
+        let mut v = open(&r, true).unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+        let folder = v.find(ROOT, "папка").unwrap();
+        assert!(v.list(folder).unwrap().len() >= 100, "cut at {n}: files are gone");
+        for i in (1..100).step_by(2) {
+            let id = v
+                .find(folder, &format!("прежний файл {i:03}"))
+                .unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+            let mut b = [0; 1500];
+            let len = v.read(id, 0, &mut b).unwrap();
+            assert_eq!(b[..len], *format!("{i}").repeat(500).as_bytes(), "cut at {n}");
+        }
+        v.create(ROOT, "после", false).unwrap();
+        v.close().unwrap();
+        let report = fsck::check_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
+        assert!(
+            !report.dirty && report.findings.is_empty(),
+            "cut at {n}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn reading_such_a_disk_changes_nothing_on_it() {
+    for (n, r) in cuts().step_by(5) {
+        let before = data(&r);
+        let mut v = open(&r, false).unwrap();
+        let folder = v.find(ROOT, "папка").unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+        assert!(v.list(folder).unwrap().len() >= 100, "cut at {n}");
+        v.close().unwrap();
+        assert!(data(&r) == before, "cut at {n}: the disk was written");
+    }
+}
+
+/// Windows changes the first pages of its log whenever it works with the disk.
+#[test]
+fn what_somebody_did_after_us_is_not_written_over() {
+    let mut tried = 0;
+    for (n, r) in cuts().step_by(5) {
+        let dirty = |r: &Ram| fsck::is_dirty_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+        if !dirty(&r) {
+            continue;
+        }
+        let at = log(&r);
+        r.0.lock().unwrap().0[at + 40] ^= 1;
+        let before = data(&r);
+        assert!(
+            open(&r, true).is_err(),
+            "cut at {n}: a disk Windows has worked with was opened"
+        );
+        assert!(data(&r) == before, "cut at {n}: and written");
+        tried += 1;
+    }
+    assert!(tried > 5, "{tried}");
+}
+
+#[test]
+fn the_first_pages_of_the_log_are_never_touched_and_nothing_is_left_after_closing() {
+    let before = start();
+    let r = disk(before.clone(), usize::MAX);
+    work(&r).unwrap();
+    let (at, after) = (log(&r), data(&r));
+    assert!(before[at..at + HEAD] == after[at..at + HEAD]);
+    assert!(!after[at + HEAD..at + (3 << 20)]
+        .windows(8)
+        .step_by(512)
+        .any(|w| w == b"DISKLOG1"));
+    let mut d = Disk::new(r, SIZE, 512).unwrap();
+    let mut first = [0; 4];
+    d.read_exact_at(at as u64, &mut first).unwrap();
+    assert_eq!(&first, b"RSTR");
+}

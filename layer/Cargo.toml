@@ -11,6 +11,8 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rust-fs-ntfs = { path = ".." }
+# Already in the tree: the engine uses it.
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
