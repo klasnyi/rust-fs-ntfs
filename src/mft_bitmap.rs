@@ -492,7 +492,9 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
         let declared_bits = old.declared_bits();
         let declared_bytes = declared_bits.div_ceil(8);
         let first = old.records.min(declared_bits);
-        let new_bitmap_bytes = new_records.div_ceil(8);
+        // Eight bytes at a time, as Windows does: chkdsk calls any other length
+        // incorrect. The bits past the last record stay clear.
+        let new_bitmap_bytes = new_records.div_ceil(64) * 8;
         match &old.layout {
             MftBitmapLayout::NonResident { .. } => {
                 for byte in first / 8..new_bitmap_bytes {
@@ -501,7 +503,7 @@ fn grow_io<T: BlockIo + ?Sized>(io: &mut T, old: &MftBitmap) -> Result<(), Error
                         continue;
                     }
                     let lo = (byte * 8).max(first) - byte * 8;
-                    let hi = (byte * 8 + 8).min(new_records) - byte * 8;
+                    let hi = new_records.saturating_sub(byte * 8).min(8);
                     let mask = (lo..hi).fold(0u8, |m, bit| m | (1 << bit));
                     let value = read_bitmap_byte_io(io, old, byte)?;
                     if value & mask != 0 {

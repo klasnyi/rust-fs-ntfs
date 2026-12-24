@@ -231,9 +231,10 @@ def cut(stand, name, every):
         # Taking the mark off is two writes; between them only the copy of the mark differs.
         text = problems(c)
         repaired = [x for x in text.splitlines() if re.match('Correcting|Deleting|Recovering|Fixing|Sorting', x) and 'MFT) mirror' not in x]
-        bare = not marked and bool(repaired)
+        # A torn root folder cannot be opened, and then there is no answer about the mark.
+        bare = said.stdout.strip().endswith('is NOT Dirty') and bool(repaired)
         lost, unrepaired, unmarked = lost + bool(gone), unrepaired + bool(again.returncode), unmarked + bare
-        print(f'{s}: marked {marked}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
+        print(f'{s}: {'marked' if marked else 'NOT marked'}, chkdsk {c.returncode} then {again.returncode}, old files gone {len(gone)} {gone[:2]}, not what was written {len(strange)} {strange[:2]}')
         if gone or strange or bare: print('   ', (said.stdout + said.stderr).strip(), '\n    ' + '\n    '.join(text.splitlines()[:8]))
     print(f'VERDICT: old files gone in {lost} states, files with garbage in {garbage}, not repaired {unrepaired}, damaged and not marked {unmarked}')
     return 2 if lost or garbage or unrepaired or unmarked else 0
