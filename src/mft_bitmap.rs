@@ -285,7 +285,7 @@ fn find_free_record_from_io<T: BlockIo + ?Sized>(
         found = scan_free_record_from_io(io, bm, hint, floor)?;
     }
     if let (Some(record), Some(ended)) = (found, io.searched()) {
-        ended[1] = record + 1;
+        ended[1] = record;
     }
     Ok(found)
 }

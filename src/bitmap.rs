@@ -267,6 +267,9 @@ pub fn find_free_run_io<T: BlockIo + ?Sized>(
     n_clusters: u64,
     hint_lcn: u64,
 ) -> Result<Option<u64>, Error> {
+    if (1..=n_clusters).contains(&io.searched().map_or(0, |known| known[2])) {
+        return Ok(None);
+    }
     let from = search_from_io(io, bm, n_clusters, hint_lcn)?;
     // What was given back only in memory costs a flush, so it comes second.
     let mut found = None;
@@ -280,8 +283,10 @@ pub fn find_free_run_io<T: BlockIo + ?Sized>(
     if found.is_none() {
         found = scan_free_run_io(io, bm, n_clusters, from)?;
     }
-    if let (Some(lcn), Some(ended)) = (found, io.searched()) {
-        ended[0] = lcn + n_clusters;
+    match (found, io.searched()) {
+        (Some(lcn), Some(known)) => known[0] = lcn,
+        (None, Some(known)) => known[2] = n_clusters,
+        _ => {}
     }
     Ok(found)
 }
@@ -295,7 +300,7 @@ fn search_from_io<T: BlockIo + ?Sized>(
     n_clusters: u64,
     hint_lcn: u64,
 ) -> Result<u64, Error> {
-    let ended = io.searched().map_or(0, |ended| ended[0]);
+    let ended = io.searched().map_or(0, |known| known[0]);
     if ended <= hint_lcn || ended >= bm.total_bits {
         return Ok(hint_lcn);
     }
@@ -411,10 +416,10 @@ pub fn find_free_runs_io<T: BlockIo + ?Sized>(
     if found.is_none() {
         found = scan_free_runs_io(io, bm, n_clusters, from)?;
     }
-    if let (Some(&(lcn, count)), Some(ended)) =
+    if let (Some(&(lcn, _)), Some(known)) =
         (found.as_ref().and_then(|runs| runs.last()), io.searched())
     {
-        ended[0] = lcn + count;
+        known[0] = lcn;
     }
     Ok(found)
 }
@@ -488,7 +493,11 @@ pub fn allocate_io<T: BlockIo + ?Sized>(
     lcn: u64,
     n: u64,
 ) -> Result<(), Error> {
-    mutate_bits_io(io, bm, lcn, n, true)
+    mutate_bits_io(io, bm, lcn, n, true)?;
+    if let Some(known) = io.searched() {
+        known[0] = lcn + n;
+    }
+    Ok(())
 }
 
 /// Flip the bits for `[lcn..lcn+n)` to 0 (free). Fails if any bit in
@@ -512,6 +521,9 @@ pub fn free_io<T: BlockIo + ?Sized>(
             "clusters [{lcn}, +{n}) hold the volume's own structures and are not a \
              file's to free"
         )));
+    }
+    if let Some(known) = io.searched() {
+        known[2] = 0;
     }
     mutate_bits_io(io, bm, lcn, n, false)
 }

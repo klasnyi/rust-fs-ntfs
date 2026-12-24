@@ -422,11 +422,14 @@ impl<R: Raw> Volume<R> {
         let gone = match self.find_path(&there) {
             Ok(there) if there != id => Some(there),
             // Another name of the same file: nothing to do. The same name in other letters is new.
-            Ok(_) if from == dest || from.to_lowercase() != dest.to_lowercase() => return Ok(()),
+            Ok(_) if from == there || from.to_lowercase() != there.to_lowercase() => return Ok(()),
             Err(e) if e.kind() != Kind::NotFound => return Err(e),
             _ => None,
         };
-        let replaces = gone.is_some() && replace;
+        if gone.is_some() && !replace {
+            return Err(Error::exists(format!("'{new}'")));
+        }
+        let replaces = gone.is_some();
         if let (true, Some(there)) = (replaces, gone) {
             match (self.stat(id)?.is_dir, self.stat(there)?.is_dir) {
                 (true, false) => return Err(Error::not_directory(format!("'{new}' is not a folder"))),

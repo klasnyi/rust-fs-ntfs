@@ -111,7 +111,7 @@ pub struct Disk<R> {
     /// The operation needs something that was given back and is not on the disk yet.
     pub commit_first: bool,
     /// Where the engine found the last free places, see `BlockIo::searched`.
-    searched: [u64; 2],
+    searched: [u64; 3],
     /// Clusters taken since the disk was opened, less those given back.
     pub taken: i64,
     /// Content went past the queue and no barrier followed it yet.
@@ -134,7 +134,7 @@ impl<R: Raw> Disk<R> {
             changes: 0,
             before: None,
             commit_first: false,
-            searched: [0; 2],
+            searched: [0; 3],
             taken: 0,
             unordered: false,
             cache: HashMap::new(),
@@ -199,6 +199,8 @@ impl<R: Raw> Disk<R> {
     }
 
     pub fn undo(&mut self) {
+        // What the operation has taken is free again.
+        self.searched[2] = 0;
         for (at, w) in self.before.take().into_iter().flatten() {
             self.wait(at, w);
         }
@@ -580,7 +582,7 @@ impl<R: Raw> BlockIo for Disk<R> {
         true
     }
 
-    fn searched(&mut self) -> Option<&mut [u64; 2]> {
+    fn searched(&mut self) -> Option<&mut [u64; 3]> {
         Some(&mut self.searched)
     }
 

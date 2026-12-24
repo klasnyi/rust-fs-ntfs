@@ -216,6 +216,17 @@ fn names_another_system_left_as_they_are_can_be_worked_with() {
     assert!(v.create(ROOT, "a:b0", false).is_err(), "a second file by the same name");
     v.rename(ROOT, "a:b1", ROOT, "c:d", false).unwrap();
     v.remove(ROOT, "a:b2").unwrap();
+    v.create(ROOT, "plain", false).unwrap();
+    assert!(
+        v.rename(ROOT, "plain", ROOT, "a:b0", false).is_err(),
+        "two files by one name"
+    );
+    v.rename(ROOT, "a:b0", ROOT, "a:b0", false).unwrap();
+    v.rename(ROOT, "a:b0", ROOT, "A:B0", false).unwrap();
+    let id = v.find(ROOT, "A:B0").unwrap();
+    v.rename(ROOT, "plain", ROOT, "a:b0", true).unwrap();
+    assert!(v.stat(id).is_err());
+    let id = v.find(ROOT, "a:b0").unwrap();
     v.set_attribute(id, "note", Some(b"x")).unwrap();
     let mut v = again(v, &r);
     let names = v.list(ROOT).unwrap().into_iter().map(|e| e.name).collect();
@@ -228,5 +239,66 @@ fn the_root_takes_marks_too() {
     v.set_marks(ROOT, HIDDEN, 0).unwrap();
     assert_eq!(v.stat(ROOT).unwrap().file_attributes & 3, HIDDEN);
     v.set_marks(ROOT, 0, HIDDEN).unwrap();
+    again(v, &r);
+}
+
+/// The attributes of a folder may leave no room in its record for its names, and for the marks
+/// of the blocks where they go then.
+#[test]
+fn a_folder_with_attributes_takes_files() {
+    let mut refused = Vec::new();
+    for size in (0..700).step_by(12) {
+        let (mut v, r) = volume();
+        let folder = v.create(ROOT, "папка", true).unwrap();
+        v.set_attribute(folder, "a", Some(&vec![1; size])).unwrap();
+        for i in 0..20 {
+            if let Err(e) = v.create(folder, &format!("длинное имя файла {i}"), false) {
+                refused.push(format!("{size} bytes, file {i}: {e}"));
+            }
+        }
+        let mut v = again(v, &r);
+        let folder = v.find(ROOT, "папка").unwrap();
+        assert!(v.attribute(folder, "a").unwrap() == vec![1; size]);
+    }
+    assert!(
+        refused.is_empty(),
+        "{} refused, first {:?}",
+        refused.len(),
+        &refused[..refused.len().min(3)]
+    );
+}
+
+#[test]
+fn a_full_disk_says_so() {
+    let (mut v, r) = volume();
+    let folders: Vec<_> = (0..40)
+        .map(|i| v.create(ROOT, &format!("папка {i}"), true).unwrap())
+        .collect();
+    // Records for files are there, blocks for the lists of the folders are not.
+    for i in 0..3000 {
+        v.create(ROOT, &format!("{i}"), false).unwrap();
+    }
+    for i in 0..3000 {
+        v.remove(ROOT, &format!("{i}")).unwrap();
+    }
+    v.sync().unwrap();
+    let big = v.create(ROOT, "big", false).unwrap();
+    let (mut size, mut step) = (0, 1 << 20);
+    while step >= 4096 {
+        match v.set_size(big, size + step) {
+            Ok(()) => size += step,
+            Err(_) => step /= 2,
+        }
+    }
+    let mut refused = 0;
+    for i in 0..60 {
+        for &folder in &folders {
+            if let Err(e) = v.create(folder, &format!("длинное имя файла {i}"), false) {
+                assert_eq!(e.kind(), fs_ntfs::error::Kind::NoSpace, "{e}");
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0);
     again(v, &r);
 }

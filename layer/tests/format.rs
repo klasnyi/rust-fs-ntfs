@@ -160,3 +160,51 @@ fn a_large_disk_with_much_on_it_is_not_searched_from_the_start_every_time() {
     let map = fs_ntfs::bitmap::locate_bitmap_io(&mut v.disk).unwrap();
     assert_eq!(free, fs_ntfs::bitmap::count_free_io(&mut v.disk, &map).unwrap());
 }
+
+/// Much is free, but nowhere a whole megabyte of it: that is found out once, not for every write.
+#[test]
+fn a_disk_in_small_pieces_is_not_searched_over_and_over() {
+    let (log, size) = (Log::default(), 1u64 << 40);
+    format(log.clone(), size, 512, "").unwrap();
+    let mut d = Disk::new(log.clone(), size, 512).unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut d).unwrap();
+    drop(d);
+    let at = map.runs[0].lcn.unwrap() * 4096;
+    for piece in (at..at + size / 4096 / 8).step_by(1 << 16) {
+        // One block of every 64 is taken.
+        let mut bits = vec![0; 1 << 16];
+        log.clone().read(piece, &mut bits).unwrap();
+        bits.iter_mut().step_by(8).for_each(|b| *b |= 1);
+        log.clone().write(piece, &bits).unwrap();
+    }
+    let mut v = Volume::open(Disk::new(log.clone(), size, 512).unwrap(), true).unwrap();
+    let id = v.create(ROOT, "film", false).unwrap();
+    v.write(id, 0, &[1; 1 << 20]).unwrap();
+    log.0.lock().unwrap().3 = 0;
+    for i in 1..20 {
+        v.write(id, i << 20, &[1; 1 << 20]).unwrap();
+    }
+    let read = log.0.lock().unwrap().3 >> 20;
+    assert!(read < 100, "{read} MB were read");
+    // What is given back may make a whole one.
+    v.set_size(id, 0).unwrap();
+    v.sync().unwrap();
+    v.write(id, 0, &[2; 1 << 20]).unwrap();
+}
+
+/// Files made one after another leave no holes between them.
+#[test]
+fn free_space_stays_in_one_piece() {
+    let (log, size) = (Log::default(), 256 << 20);
+    format(log.clone(), size, 512, "").unwrap();
+    let mut v = Volume::open(Disk::new(log, size, 512).unwrap(), true).unwrap();
+    for i in 0..4000 {
+        v.create(ROOT, &format!("Документ {i}"), false).unwrap();
+    }
+    v.close().unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut v.disk).unwrap();
+    let bits = fs_ntfs::bitmap::read_range_io(&mut v.disk, &map, 0, map.total_bits).unwrap();
+    let free = |i: u64| bits[i as usize / 8] >> (i % 8) & 1 == 0;
+    let pieces = (1..map.total_bits).filter(|&i| free(i) && !free(i - 1)).count();
+    assert!(pieces < 8, "{pieces} pieces");
+}

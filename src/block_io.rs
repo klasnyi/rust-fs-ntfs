@@ -57,9 +57,10 @@ pub trait BlockIo {
     fn holds_back(&self) -> bool {
         false
     }
-    /// Where the last searches ended: for free clusters, for a free file record. A backend that
-    /// remembers it is not searched from the start every time, over all that is in use.
-    fn searched(&mut self) -> Option<&mut [u64; 2]> {
+    /// Where the last searches ended: for free clusters, for a free file record; and how many
+    /// clusters in one piece were not found, 0 when nothing is known. A backend that remembers it
+    /// is not searched from the start every time, over all that is in use.
+    fn searched(&mut self) -> Option<&mut [u64; 3]> {
         None
     }
     /// What the disk itself holds. It differs from [`BlockIo::read_exact_at`] only where writes
@@ -115,7 +116,7 @@ impl<T: BlockIo + ?Sized> BlockIo for &mut T {
     fn holds_back(&self) -> bool {
         (**self).holds_back()
     }
-    fn searched(&mut self) -> Option<&mut [u64; 2]> {
+    fn searched(&mut self) -> Option<&mut [u64; 3]> {
         (**self).searched()
     }
     fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {

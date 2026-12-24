@@ -969,6 +969,16 @@ impl ListedFile {
         Ok(())
     }
 
+    /// The base record of a file that had no list, once its named streams have
+    /// moved out of it.
+    pub(crate) fn without_streams<T: BlockIo + ?Sized>(
+        &mut self,
+        io: &mut T,
+    ) -> Result<Vec<u8>, Error> {
+        self.convert(io)?;
+        Ok(self.segments[0].bytes.clone())
+    }
+
     /// How much the base record's copy of a resident list grows by when
     /// an entry of `len` bytes joins it; nothing for a list in clusters.
     fn list_growth(&self, len: usize) -> usize {

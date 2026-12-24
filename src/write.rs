@@ -3772,7 +3772,7 @@ pub(crate) fn promote_parent_index_io<T: BlockIo + ?Sized>(
     let volume_bitmap = crate::bitmap::locate_bitmap_io(io)?;
     let lcn = crate::bitmap::find_free_run_io(io, &volume_bitmap, clusters, params.mft_lcn)?
         .ok_or_else(|| {
-            Error::io(format!(
+            Error::no_space(format!(
                 "no {clusters}-cluster run for the first INDX block"
             ))
         })?;
@@ -3786,12 +3786,20 @@ pub(crate) fn promote_parent_index_io<T: BlockIo + ?Sized>(
         if !dry_run && attr_io::find_attribute(&parent, AttrType::AttributeList, None).is_some() {
             listed = Some(crate::attr_list::ListedFile::open(io, parent_rec)?);
         }
-        let mut block = index_io::promote_index_root_to_first_indx(
-            &mut parent,
-            index,
-            block_size,
-            params.bytes_per_sector,
-        )?;
+        let promote = |parent: &mut Vec<u8>| {
+            let sector = params.bytes_per_sector;
+            index_io::promote_index_root_to_first_indx(parent, index, block_size, sector)
+        };
+        let mut block = match promote(&mut parent) {
+            // Not even the root of an empty index can grow by the number of its
+            // block: the named streams leave the record first.
+            Err(e) if !dry_run && listed.is_none() && e.contains("exceeds record capacity") => {
+                let file = listed.insert(crate::attr_list::ListedFile::open(io, parent_rec)?);
+                parent = file.without_streams(io)?;
+                promote(&mut parent)?
+            }
+            block => block?,
+        };
         order.insert_into_block(&mut block, entry_bytes)?;
 
         let mapping = crate::data_runs::encode_runs(&[DataRun {
@@ -3827,8 +3835,25 @@ pub(crate) fn promote_parent_index_io<T: BlockIo + ?Sized>(
             file.add(io, allocation)?;
             file.add(io, bitmap)?;
         } else {
-            crate::attr_resize::insert_attribute_sorted(&mut parent, &allocation)?;
-            crate::attr_resize::insert_attribute_sorted(&mut parent, &bitmap)?;
+            let mut full = parent.clone();
+            let fits = crate::attr_resize::insert_attribute_sorted(&mut full, &allocation)
+                .and_then(|()| crate::attr_resize::insert_attribute_sorted(&mut full, &bitmap));
+            match fits {
+                Ok(()) => parent = full,
+                // The attributes of the directory leave no room for them: some
+                // go to another record, as those of a file do.
+                Err(e) if !dry_run && e.kind() == crate::error::Kind::NoSpace => {
+                    let file = listed.insert(crate::attr_list::ListedFile::open(io, parent_rec)?);
+                    file.change_base(|record| {
+                        record.copy_from_slice(&parent);
+                        Ok(())
+                    })?;
+                    file.add(io, allocation)?;
+                    file.add(io, bitmap)?;
+                }
+                Err(e) if e.kind() != crate::error::Kind::NoSpace => return Err(e),
+                Err(_) => {}
+            }
         }
         Ok((parent, block))
     })();
