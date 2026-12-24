@@ -8475,6 +8475,36 @@ fn rmdir_unstamped_io<T: BlockIo + ?Sized>(io: &mut T, dir_path: &str) -> Result
     remove_dir_record_io(io, parent_rec, dir_rec, &basename, dir_path)
 }
 
+/// Set the namespace that the entry `name` of directory `parent_rec` carries.
+fn set_index_entry_namespace_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    parent_rec: u64,
+    name: &str,
+    namespace: u8,
+) -> Result<(), Error> {
+    let upcase = crate::upcase::UpcaseTable::load_io(io)?;
+    let (_, parent) = read_mft_record_io(io, parent_rec)?;
+    if index_io::find_index_entry(&parent, name, Some(&upcase))?.is_some() {
+        return update_mft_record_io(io, parent_rec, |record| {
+            let entry = index_io::find_index_entry(record, name, Some(&upcase))?
+                .ok_or_else(|| Error::io("race: $INDEX_ROOT entry vanished"))?;
+            index_io::set_entry_namespace(&mut record[entry.record_offset..], namespace)
+        });
+    }
+    let ia = idx_block::load_for_directory_io(io, parent_rec)?;
+    for vcn in ia.tree_block_vcns(io)? {
+        let block = idx_block::read_indx_block_io(io, &ia, vcn)?;
+        if index_io::find_entry_in_indx_block(&block, name, Some(&upcase))?.is_some() {
+            return idx_block::update_indx_block_io(io, &ia, vcn, |block| {
+                let entry = index_io::find_entry_in_indx_block(block, name, Some(&upcase))?
+                    .ok_or_else(|| Error::io("race: INDX entry vanished"))?;
+                index_io::set_entry_namespace(&mut block[entry.record_offset..], namespace)
+            });
+        }
+    }
+    Err(Error::not_found(format!("no index entry for '{name}'")))
+}
+
 /// Take away the separate 8.3 alias of the file or directory at `path`, from
 /// its directory's index and from its record, leaving the long name as Windows
 /// writes one when short names are off. `Ok(false)` when it has none.
@@ -8505,7 +8535,12 @@ pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result
             "'{path}' keeps its short name in an extension record, which is not supported"
         )));
     }
+    // A long name whose alias is gone stands alone: left as half of a pair, in
+    // the record or in the index, chkdsk looks for the other half and calls it
+    // a file name error.
+    let alone = crate::record_build::fn_namespace_for(&basename);
     remove_parent_index_entry_io(io, parent_rec, rec, &short.name)?;
+    set_index_entry_namespace_io(io, parent_rec, &basename, alone)?;
     update_mft_record_io(io, rec, |record| {
         let loc = find_file_name_attr(record, short.parent_reference, &short.name)
             .ok_or_else(|| Error::io("the short name is gone"))?;
@@ -8514,6 +8549,11 @@ pub fn drop_short_name_io<T: BlockIo + ?Sized>(io: &mut T, path: &str) -> Result
         record[used - loc.attr_length..used].fill(0);
         let left = (used - loc.attr_length) as u32;
         record[0x18..0x1C].copy_from_slice(&left.to_le_bytes());
+        if let Some((loc, _)) = find_file_name_by_name(record, parent_rec, &basename) {
+            let value = attr_io::resident_value_start(&loc)
+                .ok_or_else(|| Error::io("a name with no value"))?;
+            record[value + 0x41] = alone;
+        }
         if counted {
             let links = u16::from_le_bytes([record[0x12], record[0x13]]) - 1;
             record[0x12..0x14].copy_from_slice(&links.to_le_bytes());
