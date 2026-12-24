@@ -269,9 +269,18 @@ fn non_resident_streams_in_extension_records_are_freed_with_them() {
         );
     }
     let bm = bitmap::locate_bitmap_io(&mut io).expect("locate $Bitmap");
+    // Each change writes the list in a new place, which may be one a deleted stream held.
+    let (_, base) = mft_io::read_mft_record_io(&mut io, rec).expect("read /f's record");
+    let list = attr_io::find_attribute(&base, AttrType::AttributeList, None)
+        .filter(|l| !l.is_resident)
+        .map_or(Vec::new(), |l| {
+            let at = l.attr_offset + l.non_resident_mapping_pairs_offset.unwrap() as usize;
+            data_runs::decode_runs(&base[at..l.attr_offset + l.attr_length]).expect("decode the list's runs")
+        });
     for lcn in held {
         assert!(
-            !bitmap::is_allocated_io(&mut io, &bm, lcn).expect("read $Bitmap"),
+            !bitmap::is_allocated_io(&mut io, &bm, lcn).expect("read $Bitmap")
+                || list.iter().any(|r| r.lcn.is_some_and(|l| (l..l + r.length).contains(&lcn))),
             "cluster {lcn} a deleted stream held is still allocated"
         );
     }

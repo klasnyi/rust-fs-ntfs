@@ -109,7 +109,7 @@ fn listed_file(tag: &str, size: usize) -> (String, Vec<u8>) {
 /// The unnamed stream, read by the `ntfs` crate, and a clean `check_io`.
 fn graded(img: &str, model: &[u8]) {
     let (ntfs, mut reader) = common::open(img);
-    let back = common::read_file_all(&ntfs, &mut reader, "f");
+    let back = common::read_listed_file(&ntfs, &mut reader, img, "f");
     assert!(
         back == model,
         "/f does not read back as written through an independent parser ({} bytes, {} expected)",

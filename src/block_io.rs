@@ -53,6 +53,36 @@ pub trait BlockIo {
     fn can_sync(&self) -> bool {
         true
     }
+    /// What the disk itself holds. It differs from [`BlockIo::read_exact_at`] only where writes
+    /// wait in memory; what the disk does not lead to yet can be changed where it is.
+    fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.read_exact_at(offset, buf)
+    }
+}
+
+/// The disk as [`BlockIo::read_on_disk`] shows it, for the readers that take a [`BlockIo`].
+pub(crate) struct OnDisk<'a, T: ?Sized> {
+    pub(crate) io: &'a mut T,
+    /// With the bits set by what waits: "in use" bits show as free only what is free in both.
+    pub(crate) and_waiting: bool,
+}
+
+impl<T: BlockIo + ?Sized> BlockIo for OnDisk<'_, T> {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.io.read_on_disk(offset, buf)?;
+        if self.and_waiting {
+            let mut now = vec![0; buf.len()];
+            self.io.read_exact_at(offset, &mut now)?;
+            buf.iter_mut().zip(now).for_each(|(b, n)| *b |= n);
+        }
+        Ok(())
+    }
+    fn write_all_at(&mut self, _: u64, _: &[u8]) -> Result<(), String> {
+        Err("only for reading".into())
+    }
+    fn size(&self) -> u64 {
+        self.io.size()
+    }
 }
 
 /// Forward `BlockIo` through `&mut T` so functions can take either
@@ -72,6 +102,9 @@ impl<T: BlockIo + ?Sized> BlockIo for &mut T {
     }
     fn can_sync(&self) -> bool {
         (**self).can_sync()
+    }
+    fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        (**self).read_on_disk(offset, buf)
     }
 }
 

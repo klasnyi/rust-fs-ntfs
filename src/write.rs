@@ -11,6 +11,7 @@
 //! do not: call [`crate::fsck::refuse_hibernated_io`] or mount first.
 
 use crate::attr_io::{self, AttrType};
+use crate::attr_list::pieces;
 use crate::bitmap;
 use crate::block_io::{BlockIo, PathIo};
 use crate::data_runs::{self, DataRun};
@@ -698,6 +699,12 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     // through the list, spliced, and rewritten where the list keeps it, as
     // a whole rewrite is (#788).
     if listed_regular_file_io(io, rec)? {
+        if let Some(p) = pieces::resize_io(io, rec, |old| old.max(end))? {
+            let (params, _) = read_mft_record_io(io, rec)?;
+            let written = write_into_runs_io(io, &params, &p.runs, p.sizes_in, p.initialized, offset, data)?;
+            finish_data_write_io(io, rec)?;
+            return Ok(written);
+        }
         let end = usize::try_from(end).map_err(|_| Error::io("offset + len overflow"))?;
         let mut value = crate::read::read_attribute_value(io, rec, AttrType::Data, None)?;
         if value.len() < end {
@@ -710,13 +717,30 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     }
     let written = match resident_data_value_io(io, rec)? {
         Some(mut value) => {
-            let end = usize::try_from(end).map_err(|_| Error::io("offset + len overflow"))?;
-            if value.len() < end {
-                value.resize(end, 0);
+            let old = value.clone();
+            let far = offset > old.len() as u64 && end > LARGEST_RECORD;
+            let whole = if far {
+                Err(Error::no_space("a gap is not written out"))
+            } else {
+                let end = usize::try_from(end).map_err(|_| Error::io("offset + len overflow"))?;
+                if value.len() < end {
+                    value.resize(end, 0);
+                }
+                value[end - data.len()..end].copy_from_slice(data);
+                write_file_contents_io(io, file_path, &value)
+            };
+            match whole {
+                Ok(_) => data.len() as u64,
+                // After a long gap, or when no free run holds it whole, it grows from one cluster.
+                Err(e) if e.kind() == crate::error::Kind::NoSpace => {
+                    promote_resident_record_data_io(io, rec, &old)?;
+                    if end > old.len() as u64 {
+                        grow_nonresident_by_record_number_io(io, rec, end)?;
+                    }
+                    write_at_by_record_number_io(io, rec, offset, data)?
+                }
+                Err(e) => return Err(e),
             }
-            value[end - data.len()..end].copy_from_slice(data);
-            write_file_contents_io(io, file_path, &value)?;
-            data.len() as u64
         }
         None => {
             if end > nonresident_data_size_io(io, rec)? {
@@ -728,6 +752,9 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
     finish_data_write_io(io, rec)?;
     Ok(written)
 }
+
+/// A value longer than this is never resident.
+const LARGEST_RECORD: u64 = 4096;
 
 /// Whether `rec` is a file, not a directory, with an `$ATTRIBUTE_LIST`.
 fn listed_regular_file_io<T: BlockIo + ?Sized>(io: &mut T, rec: u64) -> Result<bool, Error> {
@@ -822,7 +849,14 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
         return Ok(0);
     }
     let (params, record) = read_mft_record_io(io, record_number)?;
-    let cluster_size = params.cluster_size;
+    if listed_regular_file_io(io, record_number)? {
+        if let Some(old) = pieces::resize_io(io, record_number, |old| old)? {
+            if offset.checked_add(data.len() as u64).is_none_or(|end| end > old.size) {
+                return Err(Error::io(format!("write past EOF: offset={offset} len={} > {}", data.len(), old.size)));
+            }
+            return write_into_runs_io(io, &params, &old.runs, old.sizes_in, old.initialized, offset, data);
+        }
+    }
 
     let loc = attr_io::find_attribute(&record, AttrType::Data, None)
         .ok_or_else(|| Error::not_found("unnamed $DATA attribute not found"))?;
@@ -868,11 +902,27 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
         return Err(Error::io("mapping_pairs range out of record"));
     }
     let runs = data_runs::decode_runs(&record[mapping_start..mapping_end])?;
+    write_into_runs_io(io, &params, &runs, record_number, initialized_length, offset, data)
+}
+
+/// Write `data` at `offset` of a stream that `runs` map. `record_number` is the record that keeps
+/// the stream's sizes, `initialized_length` one of them.
+fn write_into_runs_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    params: &crate::mft_io::BootParams,
+    runs: &[DataRun],
+    record_number: u64,
+    initialized_length: u64,
+    offset: u64,
+    data: &[u8],
+) -> Result<u64, Error> {
+    let cluster_size = params.cluster_size;
+    let end = offset + data.len() as u64;
 
     let vcn_first = offset / cluster_size;
     let vcn_last = (end - 1) / cluster_size;
     let n_clusters = vcn_last - vcn_first + 1;
-    if data_runs::range_has_hole_or_past_end(&runs, vcn_first, n_clusters) {
+    if data_runs::range_has_hole_or_past_end(runs, vcn_first, n_clusters) {
         return Err(Error::io(format!(
             "write range covers a sparse hole or extends past mapped clusters \
              (vcn {vcn_first}..{}); W2 will handle allocation",
@@ -886,7 +936,7 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
     // Zero the gap on disk first. Unmapped VCNs are skipped: nothing
     // reads them as anything but zeros either way.
     if offset > initialized_length {
-        zero_fill_range_io(io, &params, &runs, initialized_length, offset)?;
+        zero_fill_range_io(io, params, runs, initialized_length, offset)?;
     }
 
     // Walk the runs for the target range and write each contiguous span.
@@ -896,7 +946,7 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
     while cursor_in_data < data.len() {
         let vcn = file_offset / cluster_size;
         let off_in_cluster = file_offset % cluster_size;
-        let run = find_run_for_vcn(&runs, vcn)
+        let run = find_run_for_vcn(runs, vcn)
             .ok_or_else(|| Error::io(format!("no run for VCN {vcn}")))?;
         let lcn = run.lcn.expect("hole already rejected");
         // bytes we can write without crossing this run's end:
@@ -911,7 +961,7 @@ pub fn write_at_by_record_number_io<T: BlockIo + ?Sized>(
         // the boot sector, $MFT or $Bitmap, reported as a successful
         // write.
         let disk_offset = crate::mft_io::cluster_span(
-            &params,
+            params,
             lcn,
             vcn - run.starting_vcn,
             off_in_cluster,
@@ -1193,6 +1243,13 @@ fn truncate_resident_data_io<T: BlockIo + ?Sized>(
         return Ok(());
     }
     check_quota_recharge_io(io, rec)?;
+    let (_, record) = read_mft_record_io(io, rec)?;
+    if new_size > LARGEST_RECORD && holds_nonresident_data(&record) {
+        // The new part reads as zeros without being written.
+        promote_resident_record_data_io(io, rec, &value)?;
+        grow_nonresident_by_record_number_io(io, rec, new_size)?;
+        return finish_data_write_io(io, rec);
+    }
     value
         .try_reserve_exact(size.saturating_sub(value.len()))
         .map_err(|e| Error::no_space(format!("truncate: cannot hold {size} bytes: {e}")))?;
@@ -1243,7 +1300,9 @@ pub fn truncate_by_record_number_io<T: BlockIo + ?Sized>(
     // point reached it: the base record alone may not hold the unnamed
     // `$DATA` at all (#796, the record-number half of #790).
     if listed_regular_file_io(io, record_number)? {
-        truncate_listed_unnamed_data_io(io, record_number, new_size)?;
+        if pieces::resize_io(io, record_number, |_| new_size)?.is_none() {
+            truncate_listed_unnamed_data_io(io, record_number, new_size)?;
+        }
         finish_data_write_io(io, record_number)?;
         return Ok(new_size);
     }
@@ -1466,19 +1525,13 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
         return apply_grow_lengths_io(io, record_number, new_size, new_allocated);
     }
 
-    // Ask bitmap for a contiguous run.
     let bm = bitmap::locate_bitmap_io(io)?;
     let hint = runs
         .iter()
         .rev()
         .find_map(|r| r.lcn.map(|lcn| lcn + r.length))
         .unwrap_or(params.mft_lcn.saturating_add(32));
-    let new_lcn = bitmap::find_free_run_io(io, &bm, need_clusters, hint)?.ok_or_else(|| {
-        Error::no_space(format!(
-            "no contiguous free run of {need_clusters} clusters available"
-        ))
-    })?;
-    bitmap::allocate_io(io, &bm, new_lcn, need_clusters)?;
+    let new = take_clusters_io(io, &bm, &params, need_clusters, hint)?;
 
     // EVERYTHING BELOW THE ALLOCATION IS FALLIBLE AND ROLLED BACK ONCE.
     //
@@ -1492,24 +1545,23 @@ pub fn grow_nonresident_by_record_number_io<T: BlockIo + ?Sized>(
     // the free space on every attempt. See #146 and #251.
     match grow_commit_io(
         io,
-        &params,
         record_number,
         &runs,
-        new_lcn,
-        need_clusters,
-        current_last_vcn,
+        &new,
         new_size,
         new_allocated,
         new_last_vcn,
         mapping_capacity,
     ) {
         Ok(size) => Ok(size),
-        Err(e) => Err(undo_cluster_allocation_io(
-            io,
-            &bm,
-            &[(new_lcn, need_clusters)],
-            e,
-        )),
+        Err(e) => {
+            let e = undo_cluster_allocation_io(io, &bm, &new, e);
+            // A run list the record has no room for goes on in other records.
+            if e.to_string().contains(MAPPING_CAPACITY_EXCEEDED) && pieces::resize_io(io, record_number, |_| new_size)?.is_some() {
+                return Ok(new_size);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1527,59 +1579,15 @@ const MAPPING_CAPACITY_EXCEEDED: &str = "exceed attr capacity";
 #[allow(clippy::too_many_arguments)]
 fn grow_commit_io<T: BlockIo + ?Sized>(
     io: &mut T,
-    params: &crate::mft_io::BootParams,
     record_number: u64,
     runs: &[DataRun],
-    new_lcn: u64,
-    need_clusters: u64,
-    current_last_vcn: u64,
+    new: &[(u64, u64)],
     new_size: u64,
     new_allocated: u64,
     new_last_vcn: u64,
     mapping_capacity: usize,
 ) -> Result<u64, Error> {
-    // THE ALLOCATED EXTENT HAS TO BE ONE THE VOLUME CAN ADDRESS.
-    //
-    // This path committed with no `cluster_span` call anywhere, unlike
-    // the three sites PR #200 fixed. `find_free_run_io` searches the
-    // range `$Bitmap` declares for itself, and the allocator's capacity
-    // is `volume_bytes().div_ceil(cluster_size)` -- which, on the
-    // volumes this mkfs writes, includes a final partial cluster that
-    // every transfer bound rejects. A free bit there produced a
-    // committed, permanently allocated extent that nothing can ever read
-    // or write, reported as a successful grow. Checked here, before the
-    // record names the clusters, so the refusal rolls the allocation
-    // back instead of persisting it. See #223.
-    let span_bytes = need_clusters
-        .checked_mul(params.cluster_size)
-        .ok_or_else(|| {
-            Error::io(format!(
-                "grow: {need_clusters} clusters is not an addressable span"
-            ))
-        })?;
-    crate::mft_io::cluster_span(params, new_lcn, 0, 0, span_bytes, io.size()).map_err(|e| {
-        e.context(format!(
-            "grow: the {need_clusters} clusters at LCN {new_lcn} are not on the volume"
-        ))
-    })?;
-
-    // Build new run list. If the new allocation is contiguous with the
-    // last dense run, extend that run; otherwise append a new run.
-    let mut new_runs = runs.to_vec();
-    let extend_last = new_runs
-        .last()
-        .and_then(|r| r.lcn.map(|lcn| lcn + r.length == new_lcn))
-        .unwrap_or(false);
-    if extend_last {
-        let last = new_runs.last_mut().unwrap();
-        last.length += need_clusters;
-    } else {
-        new_runs.push(DataRun {
-            starting_vcn: current_last_vcn,
-            length: need_clusters,
-            lcn: Some(new_lcn),
-        });
-    }
+    let new_runs = pieces::join(runs, new);
 
     let new_mapping = data_runs::encode_runs(&new_runs)?;
 
@@ -1659,7 +1667,7 @@ fn apply_grow_lengths_io<T: BlockIo + ?Sized>(
 
 /// Split `runs` into (kept, freed) for a shrink to `new_last_vcn`.
 /// `None` ⇒ free everything (truncate to 0).
-fn split_runs_for_shrink(
+pub(crate) fn split_runs_for_shrink(
     runs: &[DataRun],
     new_last_vcn: Option<u64>,
 ) -> (Vec<DataRun>, Vec<(u64, u64)>) {
@@ -2581,6 +2589,39 @@ enum NewRecordState {
 /// prevent, and the caller heard only about the original error.
 /// `undo_new_record_io` above already argues this for the MFT record it
 /// retires; this is the same argument for the clusters.
+/// Allocate `n` clusters from `hint` on: in one run where one is long enough, else in as many
+/// pieces as it takes.
+pub(crate) fn take_clusters_io<T: BlockIo + ?Sized>(
+    io: &mut T,
+    bm: &crate::bitmap::BitmapLocation,
+    params: &crate::mft_io::BootParams,
+    n: u64,
+    hint: u64,
+) -> Result<Vec<(u64, u64)>, Error> {
+    // What was given back only in memory costs a flush, so it comes second.
+    let mut settled = crate::block_io::OnDisk { io: &mut *io, and_waiting: true };
+    let runs = if let Some(lcn) = bitmap::find_free_run_io(&mut settled, bm, n, hint)? {
+        vec![(lcn, n)]
+    } else if let Some(lcn) = bitmap::find_free_run_io(settled.io, bm, n, hint)? {
+        vec![(lcn, n)]
+    } else if let Some(runs) = bitmap::find_free_runs_io(&mut settled, bm, n, hint)? {
+        runs
+    } else {
+        bitmap::find_free_runs_io(io, bm, n, hint)?
+            .ok_or_else(|| Error::no_space(format!("no {n} free clusters")))?
+    };
+    for (i, &(lcn, count)) in runs.iter().enumerate() {
+        // `$Bitmap` may describe a last, partial cluster that nothing can read or write (#223).
+        let taken = crate::mft_io::cluster_span(params, lcn, 0, 0, count * params.cluster_size, io.size())
+            .map_err(|e| e.context(format!("the {count} clusters at LCN {lcn} are not on the volume")))
+            .and_then(|_| bitmap::allocate_io(io, bm, lcn, count));
+        if let Err(e) = taken {
+            return Err(undo_cluster_allocation_io(io, bm, &runs[..i], e));
+        }
+    }
+    Ok(runs)
+}
+
 fn undo_cluster_allocation_io<T: BlockIo + ?Sized>(
     io: &mut T,
     bm: &crate::bitmap::BitmapLocation,
@@ -7285,7 +7326,7 @@ fn split_into_extents(
 }
 
 /// The mapping pairs of `runs`, an extent starting at VCN `lowest`.
-fn encode_extent(runs: &[DataRun], lowest: u64) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode_extent(runs: &[DataRun], lowest: u64) -> Result<Vec<u8>, Error> {
     let rebased: Vec<DataRun> = runs
         .iter()
         .map(|r| DataRun {
@@ -7467,7 +7508,7 @@ fn free_named_stream_runs_io<T: BlockIo + ?Sized>(
 
 /// Free the clusters `runs` an attribute, `what`, held before it was
 /// `done`, once the records no longer name them.
-fn free_old_runs_io<T: BlockIo + ?Sized>(
+pub(crate) fn free_old_runs_io<T: BlockIo + ?Sized>(
     io: &mut T,
     what: &str,
     done: &str,
@@ -8162,7 +8203,7 @@ fn write_listed_unnamed_data_io<T: BlockIo + ?Sized>(
 /// when they can take a new value where they are: every run maps
 /// clusters, and each extent starts at the VCN the one before it ended.
 /// `None` when they cannot.
-fn reusable_runs(
+pub(crate) fn reusable_runs(
     file: &crate::attr_list::ListedFile,
     extents: &[crate::attr_list::Found],
 ) -> Result<Option<Vec<DataRun>>, Error> {

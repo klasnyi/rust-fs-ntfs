@@ -136,6 +136,30 @@ pub fn read_file_all(ntfs: &Ntfs, reader: &mut Reader, path: &str) -> Vec<u8> {
     buf
 }
 
+/// [`read_file_all`] of a file with an `$ATTRIBUTE_LIST`, with zeros past its initialized size,
+/// which Windows reads there and the `ntfs` crate does not (#1162).
+pub fn read_listed_file(ntfs: &Ntfs, reader: &mut Reader, image: &str, path: &str) -> Vec<u8> {
+    use fs_ntfs::attr_io::{self, AttrType};
+    let mut io = fs_ntfs::block_io::PathIo::open_ro(std::path::Path::new(image)).expect("open_ro");
+    let rec = fs_ntfs::read::resolve_path(&mut io, path).expect("resolve the file");
+    let list = fs_ntfs::read::read_attribute_value(&mut io, rec, AttrType::AttributeList, None);
+    let first = fs_ntfs::read::parse_attribute_list(&list.expect("read the list"))
+        .expect("parse the list")
+        .into_iter()
+        .find(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
+        .expect("the list names the unnamed $DATA");
+    let (_, record) = fs_ntfs::mft_io::read_mft_record_io(&mut io, first.record_number).expect("read its record");
+    let loc = attr_io::find_attribute(&record, AttrType::Data, None).expect("the unnamed $DATA");
+    let mut all = read_file_all(ntfs, reader, path);
+    if !loc.is_resident {
+        let at = loc.attr_offset + attr_io::attr_off::NONRES_INITIALIZED_LENGTH;
+        let valid = u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+        assert!(valid <= all.len() as u64, "initialized past the end of the file");
+        all[valid as usize..].fill(0);
+    }
+    all
+}
+
 /// A file's logical contents as Windows reads them, zeros past its
 /// initialized size included: ntfs-3g's `ntfscat`, run at arm's length on
 /// `image` (#1162). Use this, not [`read_file_all`], wherever the bytes are

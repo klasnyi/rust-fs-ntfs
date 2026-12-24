@@ -61,10 +61,12 @@
 //! records, then the base record that holds or maps the list; records and
 //! clusters it no longer names are freed last.
 
+pub(crate) mod pieces;
+
 use crate::attr_io::{self, attr_off, AttrLocation, AttrType};
-use crate::block_io::BlockIo;
-use crate::data_runs::{self, DataRun};
-use crate::error::Error;
+use crate::block_io::{BlockIo, OnDisk};
+use crate::data_runs;
+use crate::error::{Error, Kind};
 use crate::mft_io::{self, BootParams};
 use crate::record_build::{align8, encode_file_reference};
 use crate::upcase::UpcaseTable;
@@ -293,6 +295,9 @@ pub(crate) struct ListedFile {
     list: List,
     /// The list's new value, once settled, for a non-resident list.
     list_value: Option<Vec<u8>>,
+    /// The list's value on the disk, and whether this change gave the list new clusters.
+    list_on_disk: Vec<u8>,
+    list_moved: bool,
     /// MFT records and clusters this change allocated: given back if it
     /// is abandoned.
     new_records: Vec<u64>,
@@ -330,6 +335,8 @@ impl ListedFile {
             entries: Vec::new(),
             list: List::Absent,
             list_value: None,
+            list_on_disk: Vec::new(),
+            list_moved: false,
             new_records: Vec::new(),
             new_clusters: Vec::new(),
             released_clusters: Vec::new(),
@@ -339,6 +346,7 @@ impl ListedFile {
         };
         let value = crate::read::read_attribute_value(io, base, AttrType::AttributeList, None)?;
         file.entries = decode_entries(&value)?;
+        file.list_on_disk = value;
         file.list = if loc.is_resident {
             List::Resident
         } else {
@@ -980,9 +988,15 @@ impl ListedFile {
     /// marked in `$MFT:$Bitmap` now so the next one is another, and given
     /// back if the change is abandoned.
     fn new_extension<T: BlockIo + ?Sized>(&mut self, io: &mut T) -> Result<usize, Error> {
-        let base = self.segments[0].number;
-        let (bitmap, number) =
-            crate::mft_bitmap::find_or_grow_free_record_io(io, base + EXTENSION_HINT_STEP)?;
+        let mut from = self.segments[0].number + EXTENSION_HINT_STEP;
+        let (bitmap, number) = loop {
+            let found = crate::mft_bitmap::find_or_grow_free_record_io(io, from)?;
+            // One given back only in memory costs a flush, so it is taken when there is no other.
+            if found.1 < from || !pieces::in_use_on_disk(io, &self.params, found.1)? {
+                break found;
+            }
+            from = found.1 + 1;
+        };
         crate::mft_bitmap::allocate_io(io, &bitmap, number)?;
         self.new_records.push(number);
         let sequence = mft_io::next_sequence_for_allocation_io(io, &self.params, number)?;
@@ -1204,8 +1218,28 @@ impl ListedFile {
                         continue;
                     }
                 }
-                List::NonResident { allocated, .. } => {
-                    if value.len() as u64 <= allocated {
+                List::NonResident { allocated, runs } => {
+                    if value == self.list_on_disk {
+                        return Ok(());
+                    }
+                    // The old list stays whole until the base record names the new one, so it is
+                    // written over only when the disk has no place for another.
+                    let fits = value.len() as u64 <= allocated;
+                    let known = !self.list_moved && {
+                        let bitmap = crate::bitmap::locate_bitmap_io(io)?;
+                        let mut disk = OnDisk { io: &mut *io, and_waiting: false };
+                        let first = runs.first().ok_or(Error::io("the $ATTRIBUTE_LIST maps no clusters"))?;
+                        crate::bitmap::is_allocated_io(&mut disk, &bitmap, first.0)?
+                    };
+                    if known || !fits {
+                        match self.move_list_to_clusters(io, value.len()) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(e) if fits && e.kind() == Kind::NoSpace => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if fits {
                         let loc = current.ok_or(Error::io("the $ATTRIBUTE_LIST went missing"))?;
                         let base = &mut self.segments[0].bytes;
                         for field in [
@@ -1218,9 +1252,6 @@ impl ListedFile {
                         self.segments[0].dirty = true;
                         self.list_value = Some(value);
                         return Ok(());
-                    }
-                    if self.move_list_to_clusters(io, value.len())? {
-                        continue;
                     }
                 }
             }
@@ -1247,17 +1278,8 @@ impl ListedFile {
         let cluster = self.params.cluster_size;
         let count = (len as u64).div_ceil(cluster).max(1);
         let bitmap = crate::bitmap::locate_bitmap_io(io)?;
-        let lcn = crate::bitmap::find_free_run_io(io, &bitmap, count, self.params.mft_lcn)?
-            .ok_or_else(|| {
-                Error::no_space(format!(
-                    "no free run of {count} clusters for an $ATTRIBUTE_LIST"
-                ))
-            })?;
-        let mapping = data_runs::encode_runs(&[DataRun {
-            starting_vcn: 0,
-            length: count,
-            lcn: Some(lcn),
-        }])?;
+        let new = crate::write::take_clusters_io(io, &bitmap, &self.params, count, self.params.mft_lcn)?;
+        let mapping = data_runs::encode_runs(&pieces::join(&[], &new))?;
         let current = self.list_location();
         let id = match current {
             Some(loc) => loc.attribute_id,
@@ -1275,10 +1297,13 @@ impl ListedFile {
         )?;
         let have = current.map_or(0, |l| l.attr_length);
         if free_space(&self.segments[0].bytes) + have < attr.len() {
+            for (lcn, n) in new {
+                crate::bitmap::free_io(io, &bitmap, lcn, n)?;
+            }
             return Ok(false);
         }
-        crate::bitmap::allocate_io(io, &bitmap, lcn, count)?;
-        self.new_clusters.push((lcn, count));
+        self.new_clusters.extend(&new);
+        self.list_moved = true;
         let base = &mut self.segments[0].bytes;
         match current {
             Some(loc) => crate::attr_resize::replace_attribute(base, loc.attr_offset, &attr)?,
@@ -1292,7 +1317,7 @@ impl ListedFile {
             self.released_clusters.extend(runs.iter().copied());
         }
         self.list = List::NonResident {
-            runs: vec![(lcn, count)],
+            runs: new,
             allocated: count * cluster,
         };
         Ok(true)

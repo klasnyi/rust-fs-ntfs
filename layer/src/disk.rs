@@ -236,21 +236,14 @@ impl<R: Raw> Disk<R> {
         Ok(d)
     }
 
-    /// The first bytes of something as the disk holds it now, whatever waits here.
-    fn on_disk(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
-        let from = offset / self.sector as u64 * self.sector as u64;
-        let mut d = vec![0; self.sector];
-        self.read_disk(from, &mut d)?;
-        let skip = (offset - from) as usize;
-        Ok(d[skip..skip + len].to_vec())
-    }
-
     /// The step for a whole record or folder block; `Content` for anything else.
     fn step_of(&mut self, offset: u64, buf: &[u8]) -> Result<Step, String> {
         // The second test keeps out content that only looks like a folder block.
         let words = buf.len() / 512 + 1;
         if buf.starts_with(b"INDX") && buf.len() == self.map.index_block && usize::from(buf[6]) == words {
-            let new = !self.on_disk(offset, 4)?.starts_with(b"INDX");
+            let mut now = [0; 4];
+            self.read_on_disk(offset, &mut now)?;
+            let new = !now.starts_with(b"INDX");
             return Ok(if new { Step::New } else { Step::Block });
         }
         if !buf.starts_with(b"FILE") || buf.len() != self.map.record_size {
@@ -259,7 +252,8 @@ impl<R: Raw> Disk<R> {
         if buf[0x16] & 1 == 0 {
             return Ok(Step::Unused);
         }
-        let now = self.on_disk(offset, 0x17)?;
+        let mut now = [0; 0x17];
+        self.read_on_disk(offset, &mut now)?;
         Ok(if !now.starts_with(b"FILE") || now[0x16] & 1 == 0 {
             Step::New
         } else if buf[0x20..0x26] != [0; 6] {
@@ -370,17 +364,10 @@ impl<R: Raw> BlockIo for Disk<R> {
         if buf.is_empty() {
             return Ok(());
         }
+        self.read_on_disk(offset, buf)?;
         let s = self.sector as u64;
         let (from, end) = (offset / s * s, offset + buf.len() as u64);
         let to = end.div_ceil(s) * s;
-        if from == offset && to == end {
-            self.read_disk(from, buf)?;
-        } else {
-            let mut whole = vec![0; (to - from) as usize];
-            self.read_disk(from, &mut whole)?;
-            let skip = (offset - from) as usize;
-            buf.copy_from_slice(&whole[skip..skip + buf.len()]);
-        }
         for (&at, w) in self.waiting.range(from..to) {
             let (a, b) = (at.max(offset), (at + s).min(end));
             buf[(a - offset) as usize..(b - offset) as usize]
@@ -422,6 +409,21 @@ impl<R: Raw> BlockIo for Disk<R> {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn read_on_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.check(offset, buf.len())?;
+        let s = self.sector as u64;
+        let (from, end) = (offset / s * s, offset + buf.len() as u64);
+        let to = end.div_ceil(s) * s;
+        if from == offset && to == end {
+            return self.read_disk(offset, buf);
+        }
+        let mut whole = vec![0; (to - from) as usize];
+        self.read_disk(from, &mut whole)?;
+        let skip = (offset - from) as usize;
+        buf.copy_from_slice(&whole[skip..skip + buf.len()]);
+        Ok(())
     }
 
     /// The engine asks for order here. The steps give it.

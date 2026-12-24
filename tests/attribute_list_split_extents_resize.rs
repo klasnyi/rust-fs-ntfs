@@ -217,7 +217,7 @@ fn file_is_true(img: &str, rec: u64, expected: &[u8], what: &str) -> usize {
     let extents = extents_are_true(img, rec, clusters);
     list_is_true(img, rec);
     let (ntfs, mut reader) = common::open(img);
-    let read_back = common::read_file_all(&ntfs, &mut reader, "/f");
+    let read_back = common::read_listed_file(&ntfs, &mut reader, img, "/f");
     assert!(
         read_back == expected,
         "after {what}, the ntfs crate reads {} bytes of /f, not the {} expected",
@@ -285,7 +285,7 @@ fn a_split_stream_keeps_its_extents_true_through_writes_and_truncates() {
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    io.sync_now(5);
+    io.sync_now(2);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     file_is_true(&img, rec, &expected, "a write inside it");
@@ -361,7 +361,7 @@ fn a_split_stream_is_written_with_less_free_space_than_it_holds() {
     let at = 150 * cluster + 7;
     write::write_at_io(&mut io, "/f", at as u64, &patch)
         .unwrap_or_else(|e| panic!("write {} bytes at {at} of /f: {e}", patch.len()));
-    io.sync_now(5);
+    io.sync_now(2);
     drop(io);
     expected[at..at + patch.len()].copy_from_slice(&patch);
     let extents = file_is_true(&img, rec, &expected, "a write inside it");

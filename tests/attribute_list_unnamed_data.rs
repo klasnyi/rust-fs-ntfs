@@ -200,7 +200,7 @@ fn rewrite_and_check(img: &str, rec: u64, data: &[u8]) {
     drop(io);
     list_is_true(img, rec);
     let (ntfs, mut reader) = common::open(img);
-    let read_back = common::read_file_all(&ntfs, &mut reader, "/f");
+    let read_back = common::read_listed_file(&ntfs, &mut reader, img, "/f");
     assert!(
         read_back == data,
         "the ntfs crate reads {} bytes of /f, not the {} written",
@@ -331,7 +331,7 @@ fn write_at_and_check(img: &str, rec: u64, model: &mut Vec<u8>, offset: usize, d
     drop(io);
     list_is_true(img, rec);
     let (ntfs, mut reader) = common::open(img);
-    let read_back = common::read_file_all(&ntfs, &mut reader, "/f");
+    let read_back = common::read_listed_file(&ntfs, &mut reader, img, "/f");
     assert!(
         read_back == *model,
         "after a write of {} bytes at {offset}, the ntfs crate reads {} bytes of /f \
@@ -415,7 +415,7 @@ fn truncate_and_check(img: &str, rec: u64, entry: Entry, model: &mut Vec<u8>, si
     drop(io);
     list_is_true(img, rec);
     let (ntfs, mut reader) = common::open(img);
-    let read_back = common::read_file_all(&ntfs, &mut reader, "/f");
+    let read_back = common::read_listed_file(&ntfs, &mut reader, img, "/f");
     assert!(
         read_back == *model,
         "after a truncate to {size}, the ntfs crate reads {} bytes of /f \

@@ -189,6 +189,49 @@ def s_photos(w):
     w.put(files('film', [150_000_000], 'фильм.mkv'), 'Кино')
 
 
+def grow(w, name, times, sizes=range(5000, 9900, 700)):
+    """The files of `name` grow in turn, a little at a time, so each lies on the disk in as many pieces."""
+    bits = files('bits', sizes, '{}')
+    body = {n: bytearray() for n in name}
+    data = [open(os.path.join(bits, str(i)), 'rb').read() for i in range(len(sizes))]
+    for i in range(times):
+        for n in name:
+            k = (i + len(n)) % len(sizes); b = os.path.join(bits, str(k))
+            w('patch' if body[n] else 'put', *([f'/{n}', str(len(body[n])), b] if body[n] else [b, f'/{n}']))
+            body[n] += data[k]
+    return body
+
+
+def change(w, body, name):
+    """Every way to change a file that lies in many pieces."""
+    bit = os.path.join(files('bit ' + name, [300_000], '{}'), '0'); b, a = open(bit, 'rb').read(), body[name]
+    def patch(at):
+        w('patch', f'/{name}', str(at), bit)
+        a.extend(bytes(max(0, at + len(b) - len(a)))); a[at:at + len(b)] = b
+    def cut(size):
+        w('cut', f'/{name}', str(size)); a[size:] = bytes(max(0, size - len(a)))
+    patch(len(a) * 9 // 10); patch(len(a)); cut(len(a) * 7 // 8); patch(len(a) + 777_777); cut(len(a) + 2_000_000); cut(len(a) * 5 // 6)
+
+
+def s_pieces(w):
+    """Files in thousands of pieces: their lists of pieces do not fit in one file record."""
+    body = grow(w, ['раз.bin', 'два.bin', 'три.bin'], 1000)
+    change(w, body, 'раз.bin')
+    w('rm', '/два.bin'); del body['два.bin']
+    w('cut', '/три.bin', '0'); body['три.bin'].clear()
+    # Small files made long at once, by size and by a write far away: the gap is zeros.
+    bit = os.path.join(files('small', [300], '{}'), '0'); b = open(bit, 'rb').read()
+    w('put', bit, '/длинный.bin'); w('cut', '/длинный.bin', '9000000'); body['длинный.bin'] = b + bytes(9_000_000 - 300)
+    w('put', bit, '/далеко.bin'); w('patch', '/далеко.bin', '9000000', bit); body['далеко.bin'] = b + bytes(9_000_000 - 300) + b
+    w.put(files('film', [30_000_000], 'фильм.mkv'), 'Кино')
+    for n, b in body.items(): w.model[n] = hashlib.sha256(b).hexdigest()
+
+
+def s_manypieces(w):
+    """Two files of 30 000 pieces: even the list of their records takes more than one cluster."""
+    for n, b in grow(w, ['раз.bin', 'два.bin'], 30_000, [4096]).items(): w.model[n] = hashlib.sha256(b).hexdigest()
+
+
 def s_large(w):
     """Its place takes more than 64 KB of "in use" bits; other files take it right after."""
     w.put(files('big', [2_600_000_000], 'фильм.mkv'), 'Кино')
@@ -226,36 +269,59 @@ def break_disk(off):
         f.write(bytes(4096))
 
 
-def cut(stand, name, every):
-    """The power goes off in the middle of the work and the disk goes straight to Windows:
-    chkdsk must repair it, and every file that was there before must still be somewhere on it.
-    'cut' tears writes by 4096 bytes, as disks do; 'cut512' by single sectors, the worst case."""
-    off = new_disk('4096', 96, 400, 20_000)
-    w, old = Work(off), tree(os.path.join(SRC, 'win'))
+def s_cut(w):
+    """Every operation, over a folder with old names large enough for its blocks to split and to join."""
     w.put(files('new', [R.choice([0, 300, 5000, 60_000, 400_000]) for _ in range(40)], 'новый {:03}.bin'), 'Новое')
     w('mkdir', '/Папка')
     names = sorted(k for k in w.model if k.startswith('Windows/'))
     for k in names[:10]: w.mv(k, k[:-4] + ' другое имя.bin')
     for i, k in enumerate(names[10:20]): w.mv(k, f'Папка/{i}.bin')
     for i in range(15): w.rm(f'Новое/новый {i:03}.bin')
-    # The folder with old names is large enough for its blocks to split and to join.
     more = files('more', [100] * 120, 'Из Windows {:03} и ещё один.bin')
     for f in sorted(os.listdir(more)): w('put', os.path.join(more, f), '/Windows/' + f)
+    w.gone |= set(tree(more).values())
     for k in names[100:200]: w.mv(k, 'Папка/' + k[8:])
     w('mv', '/Новое', '/Папка/Внутри')
+
+
+def s_cutpieces(w):
+    """The files that are changed were there before and lie in many pieces."""
+    for n, b in w.body.items():
+        change(w, w.body, n)
+        w.model[n] = hashlib.sha256(b).hexdigest()
+
+
+def cut(stand, name, every):
+    """The power goes off in the middle of the work and the disk goes straight to Windows:
+    chkdsk must repair it, and every file that was there before must still be somewhere on it.
+    'cut' tears writes by 4096 bytes, as disks do; 'cut512' by single sectors, the worst case."""
+    off = new_disk('4096', 96, 400, 20_000)
+    w = Work(off)
+    if name == 'cutpieces':  # the files in pieces are on the disk before the work starts
+        w.body = grow(w, ['раз.bin', 'два.bin'], 700)
+        assert not w.run(stand), 'files in pieces were refused'
+        w.lines = []
+        whole = {n: bytes(b) for n, b in w.body.items()}
+    old = tree(os.path.join(SRC, 'win'))
+    globals()['s_cutpieces' if name == 'cutpieces' else 's_cut'](w)
+    # Of a file changed in place, the part before the first change must survive.
+    kept = {}
+    for n in w.body if name == 'cutpieces' else ():
+        at = min(int(l.split('\t')[2]) for l in w.lines if l.split('\t')[1] == '/' + n)
+        kept[n] = whole[n][:at]
     log, saved, start = os.path.join(W, 'log'), os.path.join(W, 'states'), os.path.join(W, 'start.vhd')
     os.makedirs(saved)
     shutil.copy(IMG, start)
     assert not w.run(stand, '--log', log, '--every', every), 'the run itself was refused'
-    r = run(stand, 'states', start, str(off), log, os.path.join(W, 'script.txt'), '--tear', '4096' if name == 'cut' else '512', '--save', saved, '40')
+    r = run(stand, 'states', start, str(off), log, os.path.join(W, 'script.txt'), '--tear', '512' if name == 'cut512' else '4096', '--save', saved, '40')
     print(r.stdout[:3000], r.stderr)
     assert r.returncode in (0, 1) and os.listdir(saved), 'no states to judge'
     # The stand looks at every state, Windows at forty of them.
     signs = 'two owners', 'run list', 'attribute list', 'cannot be checked'
     bad = [x for x in r.stdout.splitlines() if x.strip()[:1].isdigit() and 'BROKEN' in x and any(s in x for s in signs)]
-    zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name == 'cut' else [])
+    zero = ['broken and not marked 0'] + (['old files damaged in 0'] if name != 'cut512' else [])
     bad += [x for x in r.stdout.splitlines() if x.startswith('states') and not all(z in x for z in zero)]
-    known = set(w.model.values()) | set(tree(more).values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
+    known = set(w.model.values()) | w.old | w.gone | {hashlib.sha256(b'').hexdigest()}
     lost = unrepaired = unmarked = garbage = 0
     for s in sorted(os.listdir(saved)):
         shutil.move(os.path.join(saved, s), IMG)
@@ -266,10 +332,12 @@ def cut(stand, name, every):
         again = run('chkdsk', v, '/f', '/x')
         now = tree(v + '\\')
         got = set(now.values())
-        strange = [k for k, h in now.items() if h not in known]
+        strange = [k for k, h in now.items() if h not in known and k not in kept]
         garbage += bool(strange)
-        detach()
         gone = [k for k, h in old.items() if h not in got]
+        for k, b in kept.items():
+            with open(os.path.join(v + '\\', k), 'rb') as f: gone += [k] * (f.read(len(b)) != b)
+        detach()
         # Taking the mark off is two writes; between them only the copy of the mark differs.
         text = problems(c)
         repaired = [x for x in text.splitlines() if re.match('Correcting|Deleting|Recovering|Fixing|Sorting', x) and 'MFT) mirror' not in x]
@@ -283,7 +351,7 @@ def cut(stand, name, every):
     return 2 if bad or lost or garbage or unrepaired or unmarked else 0
 
 
-MB = {'photos': 520, 'large': 3000, 'many': 300, 'folder': 200}
+MB = {'photos': 520, 'pieces': 100, 'large': 3000, 'many': 300, 'folder': 200}
 
 
 def main(stand, name, cluster='4096'):
