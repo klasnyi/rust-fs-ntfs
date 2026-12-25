@@ -338,3 +338,30 @@ fn a_look_tells_what_another_driver_may_hide() {
         ("файл.txt", false, 70_000, 1)
     );
 }
+
+#[test]
+fn a_look_gives_names_and_streams_as_macos_shows_them() {
+    let (mut v, r) = volume();
+    // What macOS shows for the characters Windows does not take (seen 25.12.2026).
+    let names = ["время 12:30?.txt", "конец.", "\u{F8FF}", "не в конце \u{F028}\u{F029}."];
+    for n in names {
+        v.create(ROOT, n, false).unwrap();
+    }
+    // A server keeps these for a Mac beside every file, most often with nothing in them; macOS does not show them.
+    let mut mark = [0u8; 60];
+    mark[..4].copy_from_slice(b"AFP\0");
+    let empty = v.create(ROOT, "a", false).unwrap();
+    v.set_attribute(empty, "AFP_AfpInfo", Some(&mark)).unwrap();
+    v.set_attribute(empty, "AFP_Resource", Some(&[])).unwrap();
+    mark[25] = 12;
+    let tagged = v.create(ROOT, "b", false).unwrap();
+    v.set_attribute(tagged, "AFP_AfpInfo", Some(&mark)).unwrap();
+    let forked = v.create(ROOT, "c", false).unwrap();
+    v.set_attribute(forked, "AFP_Resource", Some(&[1; 300])).unwrap();
+    let mut v = again(v, &r);
+    let mut all = vec![];
+    v.look(ROOT, |i| all.push((i.name, i.streams))).unwrap();
+    let streams = |n: &str| all.iter().find(|i| i.0 == n).map(|i| i.1);
+    assert_eq!(names.map(streams), [Some(0); 4], "{all:?}");
+    assert_eq!(["a", "b", "c"].map(streams), [Some(0), Some(1), Some(1)]);
+}

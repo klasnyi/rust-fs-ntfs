@@ -2,6 +2,7 @@
 //! and says nothing, so the app compares its list with this one before it erases a disk.
 
 use crate::disk::{Disk, Raw};
+use crate::names::from_disk;
 use crate::volume::{Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::{mft_io, read};
@@ -13,14 +14,15 @@ const REPARSE: u32 = 0x400;
 const ENCRYPTED: u32 = 0x4000;
 
 pub struct Item {
-    /// As it is on the disk.
+    /// As macOS shows it.
     pub name: String,
     pub record: u64,
     pub is_dir: bool,
     pub size: u64,
     pub replaced: bool,
     pub encrypted: bool,
-    /// Named streams, but for the one that tells Windows a file is from the internet.
+    /// Named streams, but for the one that tells Windows a file is from the internet, and those a
+    /// server keeps for a Mac if there is nothing in them.
     pub streams: usize,
 }
 
@@ -40,6 +42,15 @@ fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
     };
     names.remove("Zone.Identifier");
     names.remove("");
+    // Finder sets the first one on everything it copies to a server and takes the value away again.
+    for (name, from, to) in [("AFP_AfpInfo", 16, 48), ("AFP_Resource", 0, usize::MAX)] {
+        if names.contains(name) {
+            let value = read::read_attribute_value(d, record, AttrType::Data, Some(name))?;
+            if value.iter().take(to).skip(from).all(|&b| b == 0) {
+                names.remove(name);
+            }
+        }
+    }
     Ok(names.len())
 }
 
@@ -50,7 +61,7 @@ impl<R: Raw> Volume<R> {
             if read::listed_to_hosts(&e) {
                 let s = read::read_stat(&mut self.disk, e.record_number)?;
                 each(Item {
-                    name: e.name,
+                    name: from_disk(&e.name),
                     record: e.record_number,
                     is_dir: s.is_dir,
                     size: s.size,
