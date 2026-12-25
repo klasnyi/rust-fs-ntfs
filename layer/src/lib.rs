@@ -6,5 +6,6 @@ pub mod disk;
 pub mod extras;
 pub mod format;
 pub mod journal;
+pub mod look;
 pub mod names;
 pub mod volume;

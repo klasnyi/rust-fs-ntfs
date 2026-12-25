@@ -2,6 +2,7 @@
 //!
 //!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N] [--device SIZE]
 //!   stand open <image> <offset>      for writing, as after a power cut, and closes
+//!   stand look <image> <offset>      everything on it: the kind as in device.rs, the size, the path
 //!   stand format <image> <offset> <size> <label>
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
@@ -395,6 +396,24 @@ fn main() {
             let v = Volume::open(Disk::new(raw, size, sector)?, true);
             let done = v.map_err(|e| e.to_string())?.close();
             done.map(|()| 0).map_err(|e| e.to_string())
+        }),
+        ["look", image, offset] => Image::open(image, offset.parse().unwrap(), false, None).and_then(|(raw, size)| {
+            let sector = raw.sector as u32;
+            let mut v = Volume::open(Disk::new(raw, size, sector)?, false).map_err(|e| e.to_string())?;
+            let mut left = vec![(ROOT, String::new())];
+            while let Some((folder, path)) = left.pop() {
+                let mut inside = vec![];
+                v.look(folder, |i| inside.push(i)).map_err(|e| format!("{path}: {e}"))?;
+                for i in inside {
+                    let at = format!("{path}/{}", i.name);
+                    let kind = i.is_dir as u8 | (i.replaced as u8) << 1 | (i.encrypted as u8) << 2;
+                    println!("{kind}\t{}\t{at}", i.size);
+                    if i.is_dir && !i.replaced {
+                        left.push((i.record, at));
+                    }
+                }
+            }
+            Ok(0)
         }),
         ["format", image, offset, size, label] => {
             Image::open(image, offset.parse().unwrap(), true, Some(size.parse().unwrap())).and_then(

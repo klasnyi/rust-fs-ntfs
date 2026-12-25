@@ -302,3 +302,34 @@ fn a_full_disk_says_so() {
     assert!(refused > 0);
     again(v, &r);
 }
+
+#[test]
+fn a_look_tells_what_another_driver_may_hide() {
+    let (mut v, r) = volume();
+    let inside = v.create(ROOT, "Папка", true).unwrap();
+    let file = v.create(inside, "файл.txt", false).unwrap();
+    v.write(file, 0, &[7; 70_000]).unwrap();
+    v.link_to(ROOT, "ссылка", "Папка/файл.txt").unwrap();
+    // The same letter in two forms: for macOS one name, on the disk two files.
+    let forms = ["\u{439}.txt", "\u{438}\u{306}.txt"];
+    forms.map(|n| v.create(ROOT, n, false).unwrap());
+    let mut v = again(v, &r);
+    let mut look = |folder| {
+        let mut all = vec![];
+        v.look(folder, |i| {
+            all.push((i.name, i.is_dir, i.size, i.replaced, i.encrypted, i.record))
+        })
+        .unwrap();
+        all.sort();
+        all
+    };
+    let root = look(ROOT);
+    let names: Vec<&str> = root.iter().map(|i| i.0.as_str()).collect();
+    assert_eq!(names, ["Папка", "и\u{306}.txt", "й.txt", "ссылка"]);
+    let odd: Vec<&str> = root.iter().filter(|i| i.3 || i.4).map(|i| i.0.as_str()).collect();
+    assert_eq!(odd, ["ссылка"]);
+    assert!(root[0].1);
+    let one = look(root[0].5);
+    assert_eq!(one.len(), 1);
+    assert_eq!((one[0].0.as_str(), one[0].1, one[0].2), ("файл.txt", false, 70_000));
+}

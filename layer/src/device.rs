@@ -1,9 +1,9 @@
 //! A partition the system has opened for us, and what Swift calls.
 
 use crate::disk::{Disk, Raw};
-use crate::volume::Volume;
+use crate::volume::{Volume, ROOT};
 use fs_ntfs::error::Error;
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -96,6 +96,71 @@ pub unsafe extern "C" fn disks_label_ntfs(
     })
 }
 
+/// Opens the NTFS partition to look at what is on it; null: `message` says why not. `fd` has to
+/// stay open until `disks_close_ntfs`, and nothing is ever written to it.
+///
+/// # Safety
+/// `message` has room for `room` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn disks_open_ntfs(
+    fd: c_int,
+    size: u64,
+    sector: u32,
+    message: *mut c_char,
+    room: usize,
+) -> *mut c_void {
+    let mut open = std::ptr::null_mut();
+    work(fd, 0, size, c"".as_ptr(), message, room, |device, _| {
+        let volume = Volume::open(Disk::new(device, size, sector)?, false)?;
+        open = Box::into_raw(Box::new(volume)).cast();
+        Ok(())
+    });
+    open
+}
+
+/// One name in a folder: `kind` is 0 for a file and 1 for a folder, with 2 added if Windows keeps
+/// something else in place of the content, and 4 if it is encrypted.
+type Each = unsafe extern "C" fn(context: *mut c_void, name: *const c_char, record: u64, size: u64, kind: c_int);
+
+/// Every name in the folder with this record, 0 for the root of the disk. 0: done, 1: `message`
+/// says why not.
+///
+/// # Safety
+/// `volume` is from `disks_open_ntfs`; `message` has room for `room` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn disks_list_ntfs(
+    volume: *mut c_void,
+    folder: u64,
+    context: *mut c_void,
+    each: Each,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    let volume = &mut *volume.cast::<Volume<Device>>();
+    guard(message, room, || {
+        let folder = if folder == 0 { ROOT } else { folder };
+        let mut wrong = false;
+        let looked = volume.look(folder, |i| match CString::new(i.name) {
+            Ok(name) => {
+                let kind = i.is_dir as c_int | (i.replaced as c_int) << 1 | (i.encrypted as c_int) << 2;
+                each(context, name.as_ptr(), i.record, i.size, kind)
+            }
+            Err(_) => wrong = true,
+        });
+        match looked {
+            Ok(()) if wrong => Err("a name with a zero in it".into()),
+            looked => looked.map_err(|e| e.to_string()),
+        }
+    })
+}
+
+/// # Safety
+/// `volume` is from `disks_open_ntfs` and is not used after this.
+#[no_mangle]
+pub unsafe extern "C" fn disks_close_ntfs(volume: *mut c_void) {
+    drop(Box::from_raw(volume.cast::<Volume<Device>>()));
+}
+
 unsafe fn work(
     fd: c_int,
     at: u64,
@@ -107,12 +172,17 @@ unsafe fn work(
 ) -> c_int {
     let label = CStr::from_ptr(label).to_string_lossy();
     let file = ManuallyDrop::new(File::from_raw_fd(fd));
-    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match self::size(&file)? {
+    guard(message, room, || match self::size(&file)? {
         n if at == 0 && n != size || at.checked_add(size).is_none_or(|end| end > n) => {
             Err(format!("{size} bytes at {at} are not a partition: {n} are open"))
         }
         _ => act(Device { file, at }, &label).map_err(|e| e.to_string()),
-    }));
+    })
+}
+
+/// Runs the engine; what went wrong, a panic as well, goes to `message`.
+unsafe fn guard(message: *mut c_char, room: usize, act: impl FnOnce() -> Result<(), String>) -> c_int {
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
     let why = match done {
         Ok(Ok(())) => return 0,
         Ok(Err(why)) => why,

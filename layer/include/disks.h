@@ -6,5 +6,16 @@
 /// disk and the partition starts at `at`. 0: done; 1: `message` says why not.
 int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
 
+/// Opens an NTFS partition to look at what is on it, past macOS; nothing is written. NULL: `message` says why not.
+/// `fd` has to stay open until `disks_close_ntfs`.
+void *disks_open_ntfs(int fd, uint64_t size, uint32_t sector, char *message, size_t room);
+
+/// Calls back for every name in the folder with this record; 0 is the root of the disk. `kind`: 0 a file, 1 a folder;
+/// 2 is added if Windows keeps something else in place of the content (a link, a file packed as programs are, one that is
+/// only in the cloud), 4 if it is encrypted. 0: done; 1: `message` says why not.
+int disks_list_ntfs(void *volume, uint64_t folder, void *context,
+                    void (*each)(void *context, const char *name, uint64_t record, uint64_t size, int kind), char *message, size_t room);
+void disks_close_ntfs(void *volume);
+
 /// Another name for the NTFS volume on the open partition, its files stay.
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
