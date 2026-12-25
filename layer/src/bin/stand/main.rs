@@ -2,7 +2,7 @@
 //!
 //!   stand run <image> <offset> <script> [--sync none|barrier|full] [--log <file>] [--every N] [--device SIZE]
 //!   stand open <image> <offset>      for writing, as after a power cut, and closes
-//!   stand look <image> <offset>      everything on it: the kind as in device.rs, the size, the path
+//!   stand look <image> <offset>      everything on it: the kind as in device.rs, the size, the streams, the path
 //!   stand format <image> <offset> <size> <label>
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
@@ -407,7 +407,7 @@ fn main() {
                 for i in inside {
                     let at = format!("{path}/{}", i.name);
                     let kind = i.is_dir as u8 | (i.replaced as u8) << 1 | (i.encrypted as u8) << 2;
-                    println!("{kind}\t{}\t{at}", i.size);
+                    println!("{kind}\t{}\t{}\t{at}", i.size, i.streams);
                     if i.is_dir && !i.replaced {
                         left.push((i.record, at));
                     }

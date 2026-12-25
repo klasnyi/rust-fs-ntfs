@@ -310,6 +310,8 @@ fn a_look_tells_what_another_driver_may_hide() {
     let file = v.create(inside, "файл.txt", false).unwrap();
     v.write(file, 0, &[7; 70_000]).unwrap();
     v.link_to(ROOT, "ссылка", "Папка/файл.txt").unwrap();
+    v.set_attribute(file, TAGS, Some(&[1; 5000])).unwrap();
+    v.set_attribute(file, "Zone.Identifier", Some(b"internet")).unwrap();
     // The same letter in two forms: for macOS one name, on the disk two files.
     let forms = ["\u{439}.txt", "\u{438}\u{306}.txt"];
     forms.map(|n| v.create(ROOT, n, false).unwrap());
@@ -317,7 +319,7 @@ fn a_look_tells_what_another_driver_may_hide() {
     let mut look = |folder| {
         let mut all = vec![];
         v.look(folder, |i| {
-            all.push((i.name, i.is_dir, i.size, i.replaced, i.encrypted, i.record))
+            all.push((i.name, i.is_dir, i.size, i.replaced, i.encrypted, i.record, i.streams))
         })
         .unwrap();
         all.sort();
@@ -331,5 +333,8 @@ fn a_look_tells_what_another_driver_may_hide() {
     assert!(root[0].1);
     let one = look(root[0].5);
     assert_eq!(one.len(), 1);
-    assert_eq!((one[0].0.as_str(), one[0].1, one[0].2), ("файл.txt", false, 70_000));
+    assert_eq!(
+        (one[0].0.as_str(), one[0].1, one[0].2, one[0].6),
+        ("файл.txt", false, 70_000, 1)
+    );
 }

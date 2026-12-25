@@ -1,9 +1,11 @@
 //! What lies in a folder, read past every other driver: the one of macOS shows some files wrong
 //! and says nothing, so the app compares its list with this one before it erases a disk.
 
-use crate::disk::Raw;
+use crate::disk::{Disk, Raw};
 use crate::volume::{Result, Volume};
-use fs_ntfs::read;
+use fs_ntfs::attr_io::{self, AttrType};
+use fs_ntfs::{mft_io, read};
+use std::collections::HashSet;
 
 /// Windows keeps something in place of the content: a link, a file packed as programs are, one
 /// that is only in the cloud.
@@ -18,6 +20,27 @@ pub struct Item {
     pub size: u64,
     pub replaced: bool,
     pub encrypted: bool,
+    /// Named streams, but for the one that tells Windows a file is from the internet.
+    pub streams: usize,
+}
+
+fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
+    let data = AttrType::Data as u32;
+    let (_, bytes) = mft_io::read_mft_record_io(d, record)?;
+    let mut names: HashSet<String> = if attr_io::find_attribute(&bytes, AttrType::AttributeList, None).is_some() {
+        let list = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
+        let all = read::parse_attribute_list(&list)?;
+        all.into_iter()
+            .filter(|e| e.type_code == data)
+            .filter_map(|e| e.name)
+            .collect()
+    } else {
+        let all = attr_io::iter_attributes(&bytes).filter(|a| a.type_code == data && a.name_length > 0);
+        all.map(|a| attr_io::decode_attr_name(&bytes, &a)).collect()
+    };
+    names.remove("Zone.Identifier");
+    names.remove("");
+    Ok(names.len())
 }
 
 impl<R: Raw> Volume<R> {
@@ -33,6 +56,7 @@ impl<R: Raw> Volume<R> {
                     size: s.size,
                     replaced: s.file_attributes & REPARSE != 0,
                     encrypted: s.file_attributes & ENCRYPTED != 0,
+                    streams: streams(&mut self.disk, e.record_number)?,
                 });
             }
         }

@@ -119,8 +119,16 @@ pub unsafe extern "C" fn disks_open_ntfs(
 }
 
 /// One name in a folder: `kind` is 0 for a file and 1 for a folder, with 2 added if Windows keeps
-/// something else in place of the content, and 4 if it is encrypted.
-type Each = unsafe extern "C" fn(context: *mut c_void, name: *const c_char, record: u64, size: u64, kind: c_int);
+/// something else in place of the content, and 4 if it is encrypted; `streams`: how many named
+/// streams it has, but for the mark «from the internet».
+type Each = unsafe extern "C" fn(
+    context: *mut c_void,
+    name: *const c_char,
+    record: u64,
+    size: u64,
+    kind: c_int,
+    streams: c_int,
+);
 
 /// Every name in the folder with this record, 0 for the root of the disk. 0: done, 1: `message`
 /// says why not.
@@ -143,7 +151,7 @@ pub unsafe extern "C" fn disks_list_ntfs(
         let looked = volume.look(folder, |i| match CString::new(i.name) {
             Ok(name) => {
                 let kind = i.is_dir as c_int | (i.replaced as c_int) << 1 | (i.encrypted as c_int) << 2;
-                each(context, name.as_ptr(), i.record, i.size, kind)
+                each(context, name.as_ptr(), i.record, i.size, kind, i.streams as c_int)
             }
             Err(_) => wrong = true,
         });

@@ -12,9 +12,11 @@ void *disks_open_ntfs(int fd, uint64_t size, uint32_t sector, char *message, siz
 
 /// Calls back for every name in the folder with this record; 0 is the root of the disk. `kind`: 0 a file, 1 a folder;
 /// 2 is added if Windows keeps something else in place of the content (a link, a file packed as programs are, one that is
-/// only in the cloud), 4 if it is encrypted. 0: done; 1: `message` says why not.
+/// only in the cloud), 4 if it is encrypted. `streams`: how many named streams it has, but for the mark «from the internet».
+/// 0: done; 1: `message` says why not.
 int disks_list_ntfs(void *volume, uint64_t folder, void *context,
-                    void (*each)(void *context, const char *name, uint64_t record, uint64_t size, int kind), char *message, size_t room);
+                    void (*each)(void *context, const char *name, uint64_t record, uint64_t size, int kind, int streams),
+                    char *message, size_t room);
 void disks_close_ntfs(void *volume);
 
 /// Another name for the NTFS volume on the open partition, its files stay.
