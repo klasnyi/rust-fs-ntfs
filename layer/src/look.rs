@@ -2,7 +2,7 @@
 //! and says nothing, so the app compares its list with this one before it erases a disk.
 
 use crate::disk::{Disk, Raw};
-use crate::folder::is_named;
+use crate::folder::is_old;
 use crate::names::from_disk;
 use crate::volume::{Id, Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -66,8 +66,9 @@ impl<R: Raw> Volume<R> {
                 let s = read::read_stat(&mut self.disk, e.record_number)?;
                 let (_, bytes) = mft_io::read_mft_record_io(&mut self.disk, e.record_number)?;
                 // A name may be left from a file whose record another one has by now: it must not lead there.
-                let old = matches!(is_named(&mut self.disk, e.record_number, folder, &e.name), Ok(false));
-                let uses = mft_io::record_sequence(&bytes).wrapping_sub(old as u16);
+                let uses = mft_io::record_sequence(&bytes);
+                let old = is_old(&mut self.disk, e.record_number, uses, folder, &e.name).unwrap_or(false);
+                let uses = uses.wrapping_sub(old as u16);
                 each(Item {
                     name: from_disk(&e.name),
                     id: e.record_number | u64::from(uses) << 48,

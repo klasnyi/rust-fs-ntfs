@@ -213,6 +213,8 @@ fn differs(seen: &Tree, tree: &Tree, moments: &[Moment]) -> Option<String> {
 fn work(ram: &Ram, tree: &Tree, dice: &mut Dice, [longest, sync, sector]: [usize; 3]) -> Vec<Moment> {
     let open = || (0..2).find_map(|_| Volume::open(ram.disk(sector), true).ok()).unwrap();
     let (mut v, mut tree, mut moments) = (open(), tree.clone(), vec![(0, true, tree.clone())]);
+    let fails_later = || ram.0.lock().unwrap().fail.is_some();
+    let mut good = fails_later();
     for left in (0..OPERATIONS).rev() {
         let before = tree.clone();
         if let Err(e) = change(&mut v, &mut tree, dice, longest) {
@@ -229,8 +231,18 @@ fn work(ram: &Ram, tree: &Tree, dice: &mut Dice, [longest, sync, sector]: [usize
         }
         let mut synced = dice.below(sync) == 0 && v.sync().is_ok();
         if dice.below(3 * sync) == 0 || left == 0 {
-            v.close().or_else(|_| v.close()).unwrap();
+            // After a failure the first call or both say so; a disk called closed has no mark.
+            let closed = v.close().or_else(|_| v.close()).is_ok();
+            assert!(
+                closed || good && !fails_later(),
+                "not closed, and the disk has not failed"
+            );
+            assert!(
+                !closed || !fsck::is_dirty_io(&mut ram.disk(sector)).unwrap(),
+                "it is marked"
+            );
             (v, synced) = (open(), true);
+            good = fails_later();
         }
         moments.push((ram.0.lock().unwrap().events.len(), synced, tree.clone()));
     }
