@@ -43,6 +43,16 @@ impl<R: Raw> Volume<R> {
     }
 }
 
+/// Some disks give every file a second, short name (8.3); it goes with the name it shortens. Without
+/// it the folder is in another order, and the path may lead to a name in other letters.
+pub fn drop_short_name<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
+    write::drop_short_name_io(d, path)?;
+    match read::resolve_path(d, path)? {
+        there if there == record => Ok(()),
+        _ => Err(twins(path)),
+    }
+}
+
 fn twins(path: &str) -> Error {
     Error::refused(format!(
         "another name differs from '{path}' only in the size of letters"
@@ -60,24 +70,57 @@ fn is_named<R: Raw>(d: &mut Disk<R>, record: u64, folder: u64, name: &str) -> Re
 /// Whether the name is left from a file whose record, used for the `uses`th time, another one has by now.
 pub fn is_old<R: Raw>(d: &mut Disk<R>, record: u64, uses: u16, folder: u64, name: &str) -> Result<bool> {
     // The folder is searched only for a name the file does not know: a folder may be long.
-    Ok(!is_named(d, record, folder, name)? && entry(d, folder, name)?.is_some_and(|(_, e)| e.sequence != uses))
+    Ok(!is_named(d, record, folder, name)? && entry(d, folder, record, name)?.is_some_and(|e| e.uses != uses))
 }
 
-/// Where a name lies, to the letter: in the record of the folder or in one of its blocks.
-type Place = (Option<(IndexAllocation, u64)>, IndexEntryLocation);
-fn entry<R: Raw>(d: &mut Disk<R>, folder: u64, name: &str) -> Result<Option<Place>> {
+/// Where the name of a file lies in its folder.
+struct Entry {
+    /// The block of the folder; without it the entry is in the record of the folder.
+    block: Option<(IndexAllocation, u64)>,
+    at: usize,
+    /// The number of uses of the record it was made for.
+    uses: u16,
+}
+
+/// The entry with this very name and this very file. The engine takes the first name that is the
+/// same in any letters; the others lie right behind it.
+fn entry<R: Raw>(d: &mut Disk<R>, folder: u64, record: u64, name: &str) -> Result<Option<Entry>> {
+    let name_there: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let number = |node: &[u8], at: usize, n: usize| {
+        let bytes = node.get(at..at + n)?;
+        Some(bytes.iter().rev().fold(0, |all, b| all << 8 | u64::from(*b)))
+    };
+    // The file, 8 bytes; the length of the entry; marks at 12, 2 is the last one; the key at 16, in it the length of the
+    // name at 0x40 and the name at 0x42.
+    let very = |node: &[u8], first: IndexEntryLocation| {
+        let mut at = first.record_offset;
+        while number(node, at + 12, 2)? & 2 == 0 {
+            let letters = number(node, at + 0x50, 1)? as usize * 2;
+            if node.get(at + 0x52..at + 0x52 + letters)? == name_there && number(node, at, 6)? == record {
+                return Some((at, number(node, at + 6, 2)? as u16));
+            }
+            at += (number(node, at + 8, 2)? as usize).max(16);
+        }
+        None
+    };
     let (_, root) = mft_io::read_mft_record_io(d, folder)?;
-    if let Some(e) = index_io::find_index_entry(&root, name, None)? {
-        return Ok(Some((None, e)));
+    // Windows may keep this list out of the first record of the folder; the engine changes no copies there either.
+    let Some(flags) = index_io::index_root_flags(&root) else {
+        return Ok(None);
+    };
+    if let Some((at, uses)) = index_io::find_index_entry(&root, name, None)?.and_then(|e| very(&root, e)) {
+        return Ok(Some(Entry { block: None, at, uses }));
     }
-    if index_io::index_root_flags(&root).unwrap_or(0) & index_io::IH_FLAG_HAS_SUBNODES == 0 {
+    if flags & index_io::IH_FLAG_HAS_SUBNODES == 0 {
         return Ok(None);
     }
     let all = idx_block::load_for_directory_io(d, folder)?;
     for vcn in all.tree_block_vcns(d)? {
         let block = idx_block::read_indx_block_io(d, &all, vcn)?;
-        if let Some(e) = index_io::find_entry_in_indx_block(&block, name, None)? {
-            return Ok(Some((Some((all, vcn)), e)));
+        if let Some((at, uses)) = index_io::find_entry_in_indx_block(&block, name, None)?.and_then(|e| very(&block, e))
+        {
+            let block = Some((all, vcn));
+            return Ok(Some(Entry { block, at, uses }));
         }
     }
     Ok(None)
@@ -91,12 +134,12 @@ pub fn show_dates<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<()> {
     let dates = dates.map(u64::to_le_bytes).concat();
     for n in write::read_file_names_by_record_number_io(d, record)? {
         let folder = n.parent_reference & RECORD;
-        let Some((block, e)) = entry(d, folder, &n.name)?.filter(|(_, e)| e.file_record_number == record) else {
+        let Some(Entry { block, at, .. }) = entry(d, folder, record, &n.name)? else {
             continue;
         };
         let put = |b: &mut [u8]| {
             // After the head of the entry and the number of the folder.
-            b[e.record_offset + 0x18..e.record_offset + 0x38].copy_from_slice(&dates);
+            b[at + 0x18..at + 0x38].copy_from_slice(&dates);
             Ok(())
         };
         match block {

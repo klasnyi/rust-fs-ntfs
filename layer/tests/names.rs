@@ -385,6 +385,24 @@ fn of_two_names_in_other_letters_the_right_one_is_changed_or_none() {
             "an attribute of {name}"
         );
 
+        // Their dates are set by the number, so both are open to that.
+        for (n, twin) in [&all[this], &all[other]].into_iter().enumerate() {
+            let day = 132_000_000_000_000_000 + n as u64;
+            let times = write::FileTimes {
+                modification: Some(day),
+                ..Default::default()
+            };
+            v.set_times(twin.1, times).unwrap();
+            let (_, dir) = mft_io::read_mft_record_io(&mut v.disk, DIR & 0xffff_ffff_ffff).unwrap();
+            let entry = dir.windows(8).position(|w| w == twin.1.to_le_bytes()).unwrap();
+            assert_eq!(
+                dir[entry + 0x20..entry + 0x28],
+                day.to_le_bytes(),
+                "the date of {}",
+                twin.0
+            );
+        }
+
         done[2] += v.remove(DIR, name).is_ok() as usize;
         assert!(seen(&mut v, DIR).contains(&all[other]), "{name} is removed");
 
@@ -430,6 +448,26 @@ fn an_old_name_does_not_lead_to_the_file_that_has_its_record_now() {
     v.recall(&[all[0].1]).unwrap();
     assert!(v.write(all[0].1, 0, b"lost").is_err());
     assert_eq!(content(&mut v, photo), b"photo");
+}
+
+/// Windows moves the list of a crowded folder out of its first record, and the engine leaves the copies there alone.
+#[test]
+fn a_date_is_set_where_the_folder_keeps_its_list_elsewhere() {
+    let mut v = volume();
+    let id = v.create(DIR, "файл", false).unwrap();
+    mft_io::update_mft_record_io(&mut v.disk, DIR & 0xffff_ffff_ffff, |r| {
+        let list = attr_io::find_attribute(r, AttrType::IndexRoot, Some("$I30")).unwrap();
+        r[list.attr_offset] = 0x91;
+        Ok(())
+    })
+    .unwrap();
+    let day = 132_000_000_000_000_000;
+    let times = write::FileTimes {
+        modification: Some(day),
+        ..Default::default()
+    };
+    v.set_times(id, times).unwrap();
+    assert_eq!(v.stat(id).unwrap().modified_nt, day);
 }
 
 /// Windows shows a folder by the copy of the dates that lies in it, until somebody opens the file.
@@ -494,4 +532,88 @@ fn a_date_is_in_the_folder_too() {
     assert!(found > 500, "{found}");
     let report = fsck::check_io(&mut v.disk).unwrap();
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+/// Changes the folder wherever its list lies.
+fn everywhere(v: &mut Volume<Ram>, change: impl Fn(&mut [u8])) {
+    let dir = DIR & 0xffff_ffff_ffff;
+    let put = |b: &mut [u8]| {
+        change(b);
+        Ok(())
+    };
+    mft_io::update_mft_record_io(&mut v.disk, dir, put).unwrap();
+    let ia = idx_block::load_for_directory_io(&mut v.disk, dir).unwrap();
+    for vcn in ia.tree_block_vcns(&mut v.disk).unwrap() {
+        idx_block::update_indx_block_io(&mut v.disk, &ia, vcn, put).unwrap();
+    }
+}
+
+/// The short name goes first, and the name that takes its place at the top of a large folder may be the same in other
+/// letters: from then on the path leads there.
+#[test]
+fn a_file_with_a_short_name_goes_and_not_its_twin() {
+    let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let place = |b: &[u8], name: &[u8]| b.windows(name.len()).position(|w| w == name);
+    let (one, two, short) = ("Aa long.txt", "aA long.txt", "AALONG~1.TXT");
+    let mut refused = 0;
+    for (before, letters) in (0..40).flat_map(|n| [(n, 1), (n, 30), (n, 60), (n, 90)]) {
+        let mut v = volume();
+        for i in 0..before {
+            v.create(DIR, &format!("A{i:03} {}", "x".repeat(letters)), false)
+                .unwrap();
+        }
+        let id = v.create(DIR, one, false).unwrap();
+        let other = v.create(DIR, "aA lonh.txt", false).unwrap();
+        v.link(DIR, one, DIR, short).unwrap();
+        for i in 0..40 {
+            v.create(DIR, &format!("b{i:03} {}", "x".repeat(letters)), false)
+                .unwrap();
+        }
+        let twin = |b: &mut [u8]| {
+            if let Some(at) = place(b, &units("aA lonh.txt")) {
+                b[at..at + units(two).len()].copy_from_slice(&units(two));
+            }
+        };
+        let kinds = |b: &mut [u8]| {
+            for (name, kind) in [(one, 1), (short, 2)] {
+                if let Some(at) = place(b, &units(name)) {
+                    b[at - 1] = kind;
+                }
+            }
+        };
+        for (id, change) in [(other, &twin as &dyn Fn(&mut [u8])), (id, &kinds)] {
+            let put = |b: &mut [u8]| {
+                change(b);
+                Ok(())
+            };
+            mft_io::update_mft_record_io(&mut v.disk, id & 0xffff_ffff_ffff, put).unwrap();
+            everywhere(&mut v, change);
+        }
+        for step in ["remove", "rename"] {
+            let was = seen(&mut v, DIR);
+            assert!(
+                was.contains(&(one.into(), id)) && was.contains(&(two.into(), other)),
+                "{before}: {was:?}"
+            );
+            let done = match step {
+                "remove" => v.remove(DIR, one),
+                _ => v.rename(DIR, one, ROOT, "moved", false),
+            };
+            let now = seen(&mut v, DIR);
+            assert!(
+                now.contains(&(two.into(), other)),
+                "{before}, {step}: the other file is gone"
+            );
+            assert_eq!(
+                now.contains(&(one.into(), id)),
+                done.is_err(),
+                "{before}, {step}: {done:?}"
+            );
+            if done.is_ok() {
+                break;
+            }
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no folder came out as it has to be for this");
 }

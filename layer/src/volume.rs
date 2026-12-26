@@ -1,7 +1,7 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::folder::show_dates;
+use crate::folder::{drop_short_name, show_dates};
 use crate::journal::Journal;
 use crate::names::{from_disk, to_disk};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -76,9 +76,8 @@ fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
     Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
 }
 
-/// Some disks give every file a second, short name (8.3); it goes with the name it shortens.
-fn remove<R: Raw>(d: &mut Disk<R>, path: &str) -> Result<()> {
-    write::drop_short_name_io(d, path)?;
+fn remove<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
+    drop_short_name(d, path, record)?;
     write::remove_io(d, path)
 }
 
@@ -396,7 +395,8 @@ impl<R: Raw> Volume<R> {
 
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
         let (path, id) = self.at(folder, name)?;
-        self.change(|d| remove(d, &path))?;
+        let record = self.record(id)?;
+        self.change(|d| remove(d, &path, record))?;
         self.forget(id);
         self.remember(id)
     }
@@ -449,7 +449,7 @@ impl<R: Raw> Volume<R> {
         if gone.is_some() && !replace {
             return Err(Error::exists(format!("'{new}'")));
         }
-        let (replaces, record) = (gone.is_some(), self.record(id)?);
+        let record = self.record(id)?;
         if let Some(there) = gone {
             match (self.stat(id)?.is_dir, self.stat(there)?.is_dir) {
                 (true, false) => return Err(Error::not_directory(format!("'{new}' is not a folder"))),
@@ -469,10 +469,10 @@ impl<R: Raw> Volume<R> {
         // the way goes only when the new one is in place, so what it frees is not needed at once.
         let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
         self.change(|d| {
-            write::drop_short_name_io(d, &from)?;
-            if replaces {
+            drop_short_name(d, &from, record)?;
+            if let Some(old) = gone {
                 go(d, &from, &aside)?;
-                remove(d, &there)?;
+                remove(d, &there, old & 0xffff_ffff_ffff)?;
                 write::rename_io(d, &format!("{parent}{aside}"), new)?;
             } else {
                 go(d, &from, new)?;
