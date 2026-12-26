@@ -1,5 +1,6 @@
 //! Extended attributes, marks, symbolic links, the label, and names Windows does not take.
 
+use fs_ntfs::error::Kind;
 use fs_ntfs::write::file_attr::{HIDDEN, READONLY};
 use fs_ntfs::{fsck, index_io, mft_io, read};
 use ntfs_layer::disk::{Disk, Raw};
@@ -319,7 +320,7 @@ fn a_look_tells_what_another_driver_may_hide() {
     let mut look = |folder| {
         let mut all = vec![];
         v.look(folder, |i| {
-            all.push((i.name, i.is_dir, i.size, i.replaced, i.encrypted, i.record, i.streams))
+            all.push((i.name, i.is_dir, i.size, i.replaced, i.encrypted, i.id, i.streams))
         })
         .unwrap();
         all.sort();
@@ -364,4 +365,71 @@ fn a_look_gives_names_and_streams_as_macos_shows_them() {
     let streams = |n: &str| all.iter().find(|i| i.0 == n).map(|i| i.1);
     assert_eq!(names.map(streams), [Some(0); 4], "{all:?}");
     assert_eq!(["a", "b", "c"].map(streams), [Some(0), Some(1), Some(1)]);
+}
+
+/// Swift keeps only the numbers it was given, nobody looks the names up for it.
+#[test]
+fn a_number_from_a_look_is_enough_to_work_with_an_item() {
+    let (mut v, r) = volume();
+    let one = v.create(ROOT, "Один", true).unwrap();
+    let two = v.create(one, "Два", true).unwrap();
+    let film = v.create(two, "фильм", false).unwrap();
+    v.write(film, 0, b"begin").unwrap();
+    let mut v = again(v, &r);
+    fn ids(v: &mut Volume<Ram>, folder: Id) -> Vec<(String, Id)> {
+        let mut all = vec![];
+        v.look(folder, |i| all.push((i.name, i.id))).unwrap();
+        all.sort();
+        all
+    }
+    assert_eq!(ids(&mut v, ROOT), [("Один".into(), one)]);
+    assert_eq!(ids(&mut v, one), [("Два".into(), two)]);
+    assert_eq!(ids(&mut v, two), [("фильм".into(), film)]);
+    v.recall(&[film]).unwrap();
+    v.write(film, 5, b" and end").unwrap();
+    // More than are kept in memory; the folder is found again after them.
+    let mut last = 0;
+    for n in 0..10_001 {
+        v.recall(&[two]).unwrap();
+        last = v.create(two, &format!("{n}"), false).unwrap();
+    }
+    v.recall(&[last]).unwrap();
+    v.write(last, 0, b"last").unwrap();
+    v.recall(&[two, ROOT]).unwrap();
+    v.rename(two, "фильм", ROOT, "кино", false).unwrap();
+    let mut buf = [0; 20];
+    assert_eq!(
+        (v.read(film, 0, &mut buf).unwrap(), &buf[..13]),
+        (13, &b"begin and end"[..])
+    );
+
+    // The record of a file that is gone goes to a new one, and the old number does not lead there.
+    v.recall(&[two]).unwrap();
+    v.remove(two, "10000").unwrap();
+    v.sync().unwrap();
+    let new = v.create(two, "новый", false).unwrap();
+    assert_eq!(new & 0xffff_ffff_ffff, last & 0xffff_ffff_ffff, "the same record");
+    v.recall(&[last]).unwrap();
+    assert_eq!(v.write(last, 0, b"lost").unwrap_err().kind(), Kind::NotFound);
+    assert_eq!(v.create(last, "a", false).unwrap_err().kind(), Kind::NotFound);
+    let mut v = again(v, &r);
+    v.recall(&[last]).unwrap();
+    assert_eq!(v.write(last, 0, b"lost").unwrap_err().kind(), Kind::NotFound);
+}
+
+#[test]
+fn names_nobody_could_open_are_refused() {
+    let (mut v, r) = volume();
+    let long = "я".repeat(256);
+    for name in ["", ".", "..", "a/b", long.as_str()] {
+        assert!(v.create(ROOT, name, false).is_err(), "'{name}'");
+        assert!(v.create(ROOT, name, true).is_err(), "'{name}'");
+    }
+    let file = v.create(ROOT, "file", false).unwrap();
+    for name in ["", ".", "..", "a/b", long.as_str()] {
+        assert!(v.rename(ROOT, "file", ROOT, name, false).is_err(), "'{name}'");
+    }
+    v.create(ROOT, &"я".repeat(255), false).unwrap();
+    v.write(file, 0, b"still here").unwrap();
+    again(v, &r);
 }

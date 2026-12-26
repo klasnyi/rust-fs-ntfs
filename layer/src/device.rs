@@ -1,8 +1,9 @@
 //! A partition the system has opened for us, and what Swift calls.
 
 use crate::disk::{Disk, Raw};
-use crate::volume::{Volume, ROOT};
+use crate::volume::{Id, Volume, ROOT};
 use fs_ntfs::error::Error;
+use fs_ntfs::write::FileTimes;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::File;
 use std::mem::ManuallyDrop;
@@ -56,8 +57,9 @@ fn size(file: &File) -> Result<u64, String> {
 }
 
 /// Formats a partition, `size` bytes long. `fd` is open for reading and writing: the partition
-/// itself, and `at` is 0, or the whole disk, and the partition starts at `at`. 0: done. 1: not
-/// done, and `message` says why, cut to `room` bytes with the closing zero. `fd` stays open.
+/// itself, and `at` is 0, or the whole disk, and the partition starts at `at`. 0: done. Otherwise
+/// a number from errno.h, and `message` says why, cut to `room` bytes with the closing zero. `fd`
+/// stays open.
 ///
 /// # Safety
 /// `label` is a C string in UTF-8; `message` has room for `room` bytes.
@@ -96,77 +98,263 @@ pub unsafe extern "C" fn disks_label_ntfs(
     })
 }
 
-/// Opens the NTFS partition to look at what is on it; null: `message` says why not. `fd` has to
-/// stay open until `disks_close_ntfs`, and nothing is ever written to it.
+/// What Swift holds between its calls.
+struct Open<R: Raw> {
+    volume: Volume<R>,
+    /// The engine has stopped in the middle of something: what waits is not whole and never goes to the disk.
+    stopped: bool,
+}
+
+impl<R: Raw> Open<R> {
+    /// One thing done with these items; 0 is the root of the disk.
+    fn act<const N: usize>(
+        &mut self,
+        ids: [u64; N],
+        act: impl FnOnce(&mut Volume<R>, [Id; N]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.stopped {
+            return Err(Error::io("the engine has stopped"));
+        }
+        self.stopped = true; // and stays so if the engine does not come back
+        let ids = ids.map(|id| if id == 0 { ROOT } else { id });
+        let done = self.volume.recall(&ids).and_then(|()| act(&mut self.volume, ids));
+        self.stopped = false;
+        done
+    }
+}
+
+/// Opens the NTFS partition. `fd` has to stay open until `disks_close_ntfs`. Without `writable`
+/// nothing is ever written to it.
 ///
 /// # Safety
-/// `message` has room for `room` bytes.
+/// `volume` has room for a pointer, `message` for `room` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn disks_open_ntfs(
     fd: c_int,
     size: u64,
     sector: u32,
+    writable: bool,
+    volume: *mut *mut c_void,
     message: *mut c_char,
     room: usize,
-) -> *mut c_void {
-    let mut open = std::ptr::null_mut();
+) -> c_int {
     work(fd, 0, size, c"".as_ptr(), message, room, |device, _| {
-        let volume = Volume::open(Disk::new(device, size, sector)?, false)?;
-        open = Box::into_raw(Box::new(volume)).cast();
+        let open = Open {
+            volume: Volume::open(Disk::new(device, size, sector)?, writable)?,
+            stopped: false,
+        };
+        *volume = Box::into_raw(Box::new(open)).cast();
         Ok(())
-    });
-    open
+    })
 }
 
-/// One name in a folder: `kind` is 0 for a file and 1 for a folder, with 2 added if Windows keeps
-/// something else in place of the content, and 4 if it is encrypted; `streams`: how many named
-/// streams it has, but for the mark «from the internet».
-type Each = unsafe extern "C" fn(
-    context: *mut c_void,
+/// What is told of a name in a folder, see disks.h.
+#[repr(C)]
+pub struct Item {
     name: *const c_char,
-    record: u64,
+    id: u64,
     size: u64,
+    created: i64,
+    modified: i64,
     kind: c_int,
     streams: c_int,
-);
+}
 
-/// Every name in the folder with this record, 0 for the root of the disk. 0: done, 1: `message`
-/// says why not.
-///
+/// 100 ns since 1601 on the disk, nanoseconds since 1970 for Swift.
+const EPOCH: i128 = 116_444_736_000_000_000;
+fn to_swift(nt: u64) -> i64 {
+    ((i128::from(nt) - EPOCH) * 100).clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+fn to_disk(ns: i64) -> u64 {
+    (i128::from(ns).div_euclid(100) + EPOCH) as u64
+}
+
 /// # Safety
-/// `volume` is from `disks_open_ntfs`; `message` has room for `room` bytes.
+/// `volume` is from `disks_open_ntfs`, `message` has room for `room` bytes; so it is for all that follow.
 #[no_mangle]
 pub unsafe extern "C" fn disks_list_ntfs(
     volume: *mut c_void,
     folder: u64,
     context: *mut c_void,
-    each: Each,
+    each: unsafe extern "C" fn(context: *mut c_void, item: *const Item),
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    let volume = &mut *volume.cast::<Volume<Device>>();
-    guard(message, room, || {
-        let folder = if folder == 0 { ROOT } else { folder };
+    on(volume, [folder], message, room, |v, [folder]| {
         let mut wrong = false;
-        let looked = volume.look(folder, |i| match CString::new(i.name) {
+        v.look(folder, |i| match CString::new(i.name) {
             Ok(name) => {
-                let kind = i.is_dir as c_int | (i.replaced as c_int) << 1 | (i.encrypted as c_int) << 2;
-                each(context, name.as_ptr(), i.record, i.size, kind, i.streams as c_int)
+                let item = Item {
+                    name: name.as_ptr(),
+                    id: i.id,
+                    size: i.size,
+                    created: to_swift(i.created),
+                    modified: to_swift(i.modified),
+                    kind: i.is_dir as c_int | (i.replaced as c_int) << 1 | (i.encrypted as c_int) << 2,
+                    streams: i.streams as c_int,
+                };
+                each(context, &item)
             }
             Err(_) => wrong = true,
-        });
-        match looked {
-            Ok(()) if wrong => Err("a name with a zero in it".into()),
-            looked => looked.map_err(|e| e.to_string()),
+        })?;
+        match wrong {
+            true => Err(Error::io("a name with a zero in it")),
+            false => Ok(()),
         }
     })
 }
 
 /// # Safety
-/// `volume` is from `disks_open_ntfs` and is not used after this.
+/// `name` is a C string, `id` has room for a number.
 #[no_mangle]
-pub unsafe extern "C" fn disks_close_ntfs(volume: *mut c_void) {
-    drop(Box::from_raw(volume.cast::<Volume<Device>>()));
+pub unsafe extern "C" fn disks_create_ntfs(
+    volume: *mut c_void,
+    folder: u64,
+    name: *const c_char,
+    is_folder: bool,
+    id: *mut u64,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [folder], message, room, |v, [folder]| {
+        *id = v.create(folder, text(name)?, is_folder)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `to` has room for `count` bytes, `got` for a number.
+#[no_mangle]
+pub unsafe extern "C" fn disks_read_ntfs(
+    volume: *mut c_void,
+    file: u64,
+    at: u64,
+    to: *mut c_void,
+    count: usize,
+    got: *mut usize,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [file], message, room, |v, [file]| {
+        *got = v.read(file, at, std::slice::from_raw_parts_mut(to.cast(), count))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `from` has `count` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn disks_write_ntfs(
+    volume: *mut c_void,
+    file: u64,
+    at: u64,
+    from: *const c_void,
+    count: usize,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [file], message, room, |v, [file]| {
+        v.write(file, at, std::slice::from_raw_parts(from.cast(), count))
+    })
+}
+
+/// # Safety
+/// As for all.
+#[no_mangle]
+pub unsafe extern "C" fn disks_date_ntfs(
+    volume: *mut c_void,
+    id: u64,
+    created: i64,
+    modified: i64,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    let times = FileTimes {
+        creation: Some(to_disk(created)),
+        modification: Some(to_disk(modified)),
+        ..Default::default()
+    };
+    on(volume, [id], message, room, |v, [id]| v.set_times(id, times))
+}
+
+/// # Safety
+/// `name` is a C string.
+#[no_mangle]
+pub unsafe extern "C" fn disks_remove_ntfs(
+    volume: *mut c_void,
+    folder: u64,
+    name: *const c_char,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [folder], message, room, |v, [folder]| {
+        v.remove(folder, text(name)?)
+    })
+}
+
+/// # Safety
+/// `name` and `new` are C strings.
+#[no_mangle]
+pub unsafe extern "C" fn disks_move_ntfs(
+    volume: *mut c_void,
+    folder: u64,
+    name: *const c_char,
+    to: u64,
+    new: *const c_char,
+    replace: bool,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [folder, to], message, room, |v, [folder, to]| {
+        v.rename(folder, text(name)?, to, text(new)?, replace)
+    })
+}
+
+/// # Safety
+/// `free` has room for a number.
+#[no_mangle]
+pub unsafe extern "C" fn disks_free_ntfs(
+    volume: *mut c_void,
+    free: *mut u64,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, [], message, room, |v, []| {
+        *free = v.info()?.free;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// As for all.
+#[no_mangle]
+pub unsafe extern "C" fn disks_sync_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
+    on(volume, [], message, room, |v, []| v.sync())
+}
+
+/// # Safety
+/// `volume` is not used after this, whatever the answer is.
+#[no_mangle]
+pub unsafe extern "C" fn disks_close_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
+    let done = on(volume, [], message, room, |v, []| v.close());
+    drop(Box::from_raw(volume.cast::<Open<Device>>()));
+    done
+}
+
+unsafe fn text<'a>(name: *const c_char) -> Result<&'a str, Error> {
+    let name = CStr::from_ptr(name).to_str();
+    name.map_err(|_| Error::invalid("the name is not UTF-8"))
+}
+
+unsafe fn on<const N: usize>(
+    volume: *mut c_void,
+    ids: [u64; N],
+    message: *mut c_char,
+    room: usize,
+    act: impl FnOnce(&mut Volume<Device>, [Id; N]) -> Result<(), Error>,
+) -> c_int {
+    let open = &mut *volume.cast::<Open<Device>>();
+    guard(message, room, || open.act(ids, act))
 }
 
 unsafe fn work(
@@ -182,24 +370,89 @@ unsafe fn work(
     let file = ManuallyDrop::new(File::from_raw_fd(fd));
     guard(message, room, || match self::size(&file)? {
         n if at == 0 && n != size || at.checked_add(size).is_none_or(|end| end > n) => {
-            Err(format!("{size} bytes at {at} are not a partition: {n} are open"))
+            Err(format!("{size} bytes at {at} are not a partition: {n} are open").into())
         }
-        _ => act(Device { file, at }, &label).map_err(|e| e.to_string()),
+        _ => act(Device { file, at }, &label),
     })
 }
 
-/// Runs the engine; what went wrong, a panic as well, goes to `message`.
-unsafe fn guard(message: *mut c_char, room: usize, act: impl FnOnce() -> Result<(), String>) -> c_int {
+/// Runs the engine. What went wrong, a panic as well, goes to `message`, and its number from errno.h back.
+unsafe fn guard(message: *mut c_char, room: usize, act: impl FnOnce() -> Result<(), Error>) -> c_int {
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
     let why = match done {
         Ok(Ok(())) => return 0,
         Ok(Err(why)) => why,
-        Err(_) => "the engine stopped".into(),
+        Err(_) => Error::io("the engine has stopped"),
     };
     if room > 0 {
         let n = why.floor_char_boundary(room - 1);
         std::ptr::copy_nonoverlapping(why.as_ptr(), message.cast(), n);
         *message.add(n) = 0;
     }
-    1
+    why.errno()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const SIZE: u64 = 16 << 20;
+
+    #[derive(Clone)]
+    struct Ram(Arc<Mutex<Vec<u8>>>);
+    impl Raw for Ram {
+        fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+            b.copy_from_slice(&self.0.lock().unwrap()[o as usize..o as usize + b.len()]);
+            Ok(())
+        }
+        fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap()[o as usize..o as usize + b.len()].copy_from_slice(b);
+            Ok(())
+        }
+        fn barrier(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn open() -> (Open<Ram>, Ram) {
+        let r = Ram(Arc::new(Mutex::new(vec![0; SIZE as usize])));
+        crate::format::format(r.clone(), SIZE, 512, "").unwrap();
+        let volume = Volume::open(Disk::new(r.clone(), SIZE, 512).unwrap(), true).unwrap();
+        (Open { volume, stopped: false }, r)
+    }
+
+    #[test]
+    fn after_the_engine_has_stopped_nothing_goes_to_the_disk() {
+        let (mut o, r) = open();
+        o.act([0], |v, [root]| v.create(root, "a", false).map(|_| ())).unwrap();
+        let was = r.0.lock().unwrap().clone();
+        let mut message = [0; 64];
+        let done = unsafe {
+            guard(message.as_mut_ptr(), message.len(), || {
+                o.act([0], |v, [root]| {
+                    v.create(root, "b", false)?;
+                    panic!("as if the engine had an error in it")
+                })
+            })
+        };
+        assert_eq!(done, libc::EIO);
+        assert!(o.act([], |v, []| v.sync()).is_err());
+        assert!(o.act([], |v, []| v.close()).is_err(), "it must not be called closed");
+        assert!(*r.0.lock().unwrap() == was);
+    }
+
+    #[test]
+    fn dates_go_there_and_back() {
+        for ns in [
+            0,
+            1_700_000_000_123_456_700,
+            -11_644_473_600 * 100_000_000,
+            i64::MIN + 8,
+        ] {
+            assert!((to_swift(to_disk(ns)) - ns).abs() < 100, "{ns}");
+        }
+        assert_eq!(to_disk(0), 116_444_736_000_000_000);
+        assert_eq!((to_swift(0), to_swift(u64::MAX)), (i64::MIN, i64::MAX));
+    }
 }

@@ -1,24 +1,60 @@
 // What Swift calls in the NTFS layer; see layer/src/device.rs.
+// 0 means done; otherwise it is a number from <errno.h>, and `message` says more, for the log.
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 /// Formats a partition open for reading and writing: `fd` is the partition itself and `at` is 0, or the whole
-/// disk and the partition starts at `at`. 0: done; 1: `message` says why not.
+/// disk and the partition starts at `at`.
 int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
-
-/// Opens an NTFS partition to look at what is on it, past macOS; nothing is written. NULL: `message` says why not.
-/// `fd` has to stay open until `disks_close_ntfs`.
-void *disks_open_ntfs(int fd, uint64_t size, uint32_t sector, char *message, size_t room);
-
-/// Calls back for every name in the folder with this record; 0 is the root of the disk. `kind`: 0 a file, 1 a folder;
-/// 2 is added if Windows keeps something else in place of the content (a link, a file packed as programs are, one that is
-/// only in the cloud), 4 if it is encrypted. `streams`: how many named streams it has, but for the mark «from the internet»
-/// and what a server keeps for a Mac with nothing in it.
-/// 0: done; 1: `message` says why not.
-int disks_list_ntfs(void *volume, uint64_t folder, void *context,
-                    void (*each)(void *context, const char *name, uint64_t record, uint64_t size, int kind, int streams),
-                    char *message, size_t room);
-void disks_close_ntfs(void *volume);
 
 /// Another name for the NTFS volume on the open partition, its files stay.
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
+
+/// Opens an NTFS partition past macOS; without `writable` nothing is written. EPERM: the disk may be read, but not written
+/// to, as Windows has not closed it or sleeps and will come back to it. `fd` has to stay open until `disks_close_ntfs`.
+/// All that follow are called one at a time, and not from inside of `each`.
+int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, char *message, size_t room);
+
+/// Everything is on the disk, and the disk is marked as closed. Whatever the answer is, `volume` is not there any more.
+int disks_close_ntfs(void *volume, char *message, size_t room);
+
+struct disks_item {
+    const char *name;
+    /// Leads to this very item as long as it is there, and never to another one. 0 is the root of the disk.
+    uint64_t id;
+    uint64_t size;
+    /// Nanoseconds since 1970.
+    int64_t created, modified;
+    /// 0 a file, 1 a folder; 2 is added if Windows keeps something else in place of the content (a link, a file packed
+    /// as programs are, one that is only in the cloud), 4 if it is encrypted.
+    int kind;
+    /// How many named streams it has, but for the mark «from the internet» and what a server keeps for a Mac with nothing in it.
+    int streams;
+};
+
+/// Calls back for every name in the folder.
+int disks_list_ntfs(void *volume, uint64_t folder, void *context,
+                    void (*each)(void *context, const struct disks_item *item), char *message, size_t room);
+
+/// EEXIST: the name is taken; large and small letters are the same.
+int disks_create_ntfs(void *volume, uint64_t folder, const char *name, bool is_folder, uint64_t *id, char *message, size_t room);
+
+/// `got` is 0 at the end of the file.
+int disks_read_ntfs(void *volume, uint64_t file, uint64_t at, void *to, size_t count, size_t *got, char *message, size_t room);
+
+/// The file grows if it has to. Small changes wait in memory for `disks_sync_ntfs`, at most 8 MB of them.
+int disks_write_ntfs(void *volume, uint64_t file, uint64_t at, const void *from, size_t count, char *message, size_t room);
+int disks_date_ntfs(void *volume, uint64_t id, int64_t created, int64_t modified, char *message, size_t room);
+
+/// A file or an empty folder.
+int disks_remove_ntfs(void *volume, uint64_t folder, const char *name, char *message, size_t room);
+
+/// Another name, another folder or both. With `replace` a file or an empty folder in the way goes, but only after the
+/// new one is in its place.
+int disks_move_ntfs(void *volume, uint64_t folder, const char *name, uint64_t to, const char *new_name, bool replace,
+                    char *message, size_t room);
+int disks_free_ntfs(void *volume, uint64_t *free, char *message, size_t room);
+
+/// Everything changed so far is on the disk after this.
+int disks_sync_ntfs(void *volume, char *message, size_t room);

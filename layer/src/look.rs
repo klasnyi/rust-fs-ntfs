@@ -3,7 +3,7 @@
 
 use crate::disk::{Disk, Raw};
 use crate::names::from_disk;
-use crate::volume::{Result, Volume};
+use crate::volume::{Id, Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::{mft_io, read};
 use std::collections::HashSet;
@@ -16,7 +16,7 @@ const ENCRYPTED: u32 = 0x4000;
 pub struct Item {
     /// As macOS shows it.
     pub name: String,
-    pub record: u64,
+    pub id: Id,
     pub is_dir: bool,
     pub size: u64,
     pub replaced: bool,
@@ -24,6 +24,9 @@ pub struct Item {
     /// Named streams, but for the one that tells Windows a file is from the internet, and those a
     /// server keeps for a Mac if there is nothing in them.
     pub streams: usize,
+    /// As the disk keeps them.
+    pub created: u64,
+    pub modified: u64,
 }
 
 fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
@@ -55,19 +58,22 @@ fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
 }
 
 impl<R: Raw> Volume<R> {
-    /// `folder` is a record: nobody changes the disk while it is read. The root is `ROOT`.
-    pub fn look(&mut self, folder: u64, mut each: impl FnMut(Item)) -> Result<()> {
+    pub fn look(&mut self, folder: Id, mut each: impl FnMut(Item)) -> Result<()> {
+        let folder = self.record(folder)?;
         for e in read::read_dir_entries(&mut self.disk, folder)? {
             if read::listed_to_hosts(&e) {
                 let s = read::read_stat(&mut self.disk, e.record_number)?;
+                let (_, bytes) = mft_io::read_mft_record_io(&mut self.disk, e.record_number)?;
                 each(Item {
                     name: from_disk(&e.name),
-                    record: e.record_number,
+                    id: e.record_number | u64::from(mft_io::record_sequence(&bytes)) << 48,
                     is_dir: s.is_dir,
                     size: s.size,
                     replaced: s.file_attributes & REPARSE != 0,
                     encrypted: s.file_attributes & ENCRYPTED != 0,
                     streams: streams(&mut self.disk, e.record_number)?,
+                    created: s.created_nt,
+                    modified: s.modified_nt,
                 });
             }
         }

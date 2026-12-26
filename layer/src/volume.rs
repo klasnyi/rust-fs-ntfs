@@ -315,6 +315,16 @@ impl<R: Raw> Volume<R> {
         Ok(id)
     }
 
+    /// For a caller that keeps only numbers: the disk itself tells where these items are. Those of
+    /// earlier calls do not pile up in memory.
+    pub fn recall(&mut self, ids: &[Id]) -> Result<()> {
+        const KEPT: usize = 10_000;
+        if self.items.len() > KEPT {
+            self.items.clear();
+        }
+        ids.iter().try_for_each(|&id| self.remember(id))
+    }
+
     /// The caller does not need the item any more.
     pub fn forget(&mut self, id: Id) {
         self.items.remove(&id);

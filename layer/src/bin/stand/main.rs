@@ -409,7 +409,7 @@ fn main() {
                     let kind = i.is_dir as u8 | (i.replaced as u8) << 1 | (i.encrypted as u8) << 2;
                     println!("{kind}\t{}\t{}\t{at}", i.size, i.streams);
                     if i.is_dir && !i.replaced {
-                        left.push((i.record, at));
+                        left.push((i.id, at));
                     }
                 }
             }

@@ -125,7 +125,7 @@ fn only_a_disk_is_formatted_from_swift() {
     };
     let left = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert!(done == 1 && left == [7; 100_000], "the file was written");
+    assert!(done == libc::EIO && left == [7; 100_000], "the file was written");
     let why = unsafe { std::ffi::CStr::from_ptr(why.as_ptr()) }.to_string_lossy();
     assert!(why.starts_with("not a disk"), "{why}");
 }
