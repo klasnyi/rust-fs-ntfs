@@ -5,7 +5,7 @@
 //! the blocks it has.
 
 use crate::disk::{Disk, Raw};
-use crate::folder::RECORD;
+use crate::folder::{knows, RECORD};
 use crate::volume::{Id, Result, Volume};
 use fs_ntfs::attr_io::{self, AttrLocation, AttrType};
 use fs_ntfs::block_io::BlockIo;
@@ -15,7 +15,7 @@ use fs_ntfs::idx_block::{self, IndexAllocation};
 use fs_ntfs::{attr_resize, bitmap, index_io, mft_io, read};
 
 mod arrange;
-use arrange::{arrange, entries, file_of, number, size_of, write_node, Entry, Node, HEAD};
+use arrange::{arrange, entries, file_of, name_of, number, size_of, write_node, Entry, Node, HEAD};
 
 fn runs_of(r: &[u8], a: &AttrLocation) -> Result<Vec<DataRun>> {
     match a.non_resident_mapping_pairs_offset {
@@ -130,6 +130,9 @@ impl List {
             if way.len() > 30 {
                 return Err(Error::io("a damaged list of a folder: it goes on for ever"));
             }
+            if passed.contains(&vcn) {
+                return Err(Error::io("a damaged list of a folder: it goes round"));
+            }
             passed.push(vcn);
             way.last_mut().expect("begins with the root").1 = i;
             way.push((Some(vcn), 0));
@@ -153,6 +156,10 @@ impl List {
             let vcn = above.get(i).map_or(end, |e| e.1);
             let vcn = vcn.ok_or_else(|| Error::io("a damaged list of a folder"))?;
             let ((here, below), here_room) = self.node(d, Some(vcn))?;
+            if i > from && below.is_some() != last.is_some() {
+                // Nodes of two levels side by side; the engine does not mix them either.
+                return Ok(false);
+            }
             (last, room) = (below, room.min(here_room));
             blocks.push(vcn);
             names.extend(here);
@@ -283,23 +290,28 @@ pub fn settle<R: Raw>(d: &mut Disk<R>, folder: Id) -> Result<()> {
     }
     let folder = folder & RECORD;
     // A node that gets the last name of the one above leaves that one without names.
-    for _ in 0..30 {
+    let mut mended = 0;
+    loop {
         let Some(list) = List::open(d, folder)? else {
             return Ok(());
         };
-        let mut way = vec![(None, 0)];
-        if !list.find(d, &mut way, &mut Vec::new(), &|node, root| {
+        let (mut way, mut passed) = (vec![(None, 0)], Vec::new());
+        if !list.find(d, &mut way, &mut passed, &|node, root| {
             (!root && node.0.is_empty()).then_some(0)
         })? {
-            return Ok(());
+            // What has been made is read as strictly as what was there.
+            return if mended > 0 { list.check(d) } else { Ok(()) };
         }
         list.check(d)?;
-        let above = way[way.len() - 2];
-        if !list.mend(d, above, &[])? {
+        // Every time there is a block less without names.
+        mended += 1;
+        if mended > list.blocks.allocated_block_vcns().len() + 30 {
+            return Err(Error::io("a list of a folder that cannot be mended"));
+        }
+        if !list.mend(d, way[way.len() - 2], &[])? {
             return list.empty(d);
         }
     }
-    Err(Error::io("a list of a folder that cannot be mended"))
 }
 
 /// The files `away` are about to go, and the engine has no room for that: their names go down to
@@ -347,9 +359,15 @@ impl List {
         if left.is_none_or(|(node, _)| !node.0.is_empty() || node.1.is_some()) {
             return Err(Error::no_space("the list of the folder has no room"));
         }
-        // Names in a block nothing leads to are of a damaged folder: they stay for chkdsk.
-        if self.blocks.allocated_block_vcns().len() > 1 {
-            return Err(Error::io("the list of the folder is damaged"));
+        // A cut may leave a block nothing leads to, with old copies of names. But a file that knows its name
+        // here is hidden by some damage, and chkdsk may still bring it back.
+        for vcn in self.blocks.allocated_block_vcns() {
+            for e in self.node(d, Some(vcn))?.0 .0 {
+                let (record, uses) = (file_of(&e), number(&e.0, 6, 2)? as u16);
+                if knows(d, record, uses, self.folder, &name_of(&e))? {
+                    return Err(Error::io("the list of the folder is damaged"));
+                }
+            }
         }
         let folder = self.folder;
         let (_, r) = mft_io::read_mft_record_io(d, folder)?;

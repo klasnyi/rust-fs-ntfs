@@ -55,6 +55,12 @@ pub fn file_of(entry: &Entry) -> u64 {
     number(&entry.0, 0, 6).unwrap_or(0)
 }
 
+pub fn name_of(entry: &Entry) -> String {
+    let letters = entry.0.get(0x50).map_or(0, |n| usize::from(*n) * 2);
+    let units = entry.0.get(0x52..0x52 + letters).unwrap_or_default().chunks_exact(2);
+    String::from_utf16_lossy(&units.map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+}
+
 /// Bytes the names take in a node that has blocks below.
 pub fn size_of(names: &[Entry]) -> usize {
     names.iter().map(|e| e.0.len() + 8).sum()

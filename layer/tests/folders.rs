@@ -178,39 +178,35 @@ fn a_damaged_list_stays_as_it_is() {
     );
 }
 
-/// Windows keeps the map of a long list out of the record of the folder. All its blocks are given back too.
-#[test]
-fn the_map_of_a_list_may_lie_elsewhere() {
-    let mut v = volume(4096);
+/// A folder of so many files whose map of blocks lies out of its record, as Windows keeps it for a crowded one.
+fn with_map_elsewhere(cluster: u32, name: &impl Fn(usize) -> String, files: usize) -> (Volume<Ram>, Id) {
+    let mut v = volume(cluster);
     let folder = v.create(ROOT, "папка", true).unwrap();
-    let record = folder & 0xffff_ffff_ffff;
-    let name = |i: usize| format!("{i:04}{}", "я".repeat(100));
-    for i in 0..300 {
+    for i in 0..files {
         v.create(folder, &name(i), false).unwrap();
     }
     v.sync().unwrap();
     let map = bitmap::locate_bitmap_io(&mut v.disk).unwrap();
     let place = bitmap::find_free_run_io(&mut v.disk, &map, 1, 0).unwrap().unwrap();
     bitmap::allocate_io(&mut v.disk, &map, place, 1).unwrap();
-    let mut value = Vec::new();
-    mft_io::update_mft_record_io(&mut v.disk, record, |r| {
+    let (mut value, size) = (Vec::new(), u64::from(cluster));
+    mft_io::update_mft_record_io(&mut v.disk, folder & 0xffff_ffff_ffff, |r| {
         let a = attr_io::find_attribute(r, AttrType::Bitmap, Some("$I30")).unwrap();
         let start = attr_io::resident_value_start(&a).unwrap();
         value = r[start..start + a.resident_value_length.unwrap() as usize].to_vec();
-        let runs = data_runs::encode_runs(&[DataRun {
+        let run = DataRun {
             starting_vcn: 0,
             length: 1,
             lcn: Some(place),
-        }])
-        .unwrap();
+        };
+        let (runs, len) = (data_runs::encode_runs(&[run]).unwrap(), value.len() as u64);
         let id = u16::from_le_bytes([r[a.attr_offset + 14], r[a.attr_offset + 15]]);
-        let len = value.len() as u64;
         let new = record_build::build_nonresident_attribute(
             AttrType::Bitmap as u32,
             Some("$I30"),
             id,
             len,
-            4096,
+            size,
             len,
             0,
             &runs,
@@ -218,22 +214,128 @@ fn the_map_of_a_list_may_lie_elsewhere() {
         attr_resize::replace_attribute(r, a.attr_offset, &new)
     })
     .unwrap();
-    value.resize(4096, 0);
-    v.disk.write_all_at(place * 4096, &value).unwrap();
+    value.resize(cluster as usize, 0);
+    v.disk.write_all_at(place * size, &value).unwrap();
     v.sync().unwrap();
-    let mut left: Vec<_> = (0..300).map(name).collect();
-    while !left.is_empty() {
-        for gone in left
-            .drain(left.len() / 3..(left.len() / 3 + 37).min(left.len()))
-            .collect::<Vec<_>>()
-        {
-            v.remove(folder, &gone).unwrap();
+    (v, folder)
+}
+
+/// All its blocks are given back too, and a refused removal changes nothing there.
+#[test]
+fn the_map_of_a_list_may_lie_elsewhere() {
+    let name = |i: usize| format!("{i:04}{}", "я".repeat([3, 120, 200][i % 3]));
+    for (cluster, journal) in [(4096, true), (65_536, true), (4096, false), (65_536, false)] {
+        let (mut v, folder) = with_map_elsewhere(cluster, &name, 300);
+        if !journal {
+            v.disk.journal = None;
         }
-        whole(&mut v, folder, &left, &format!("{} left", left.len()));
+        let (mut left, mut refused): (Vec<_>, _) = ((0..300).map(name).collect(), 0);
+        for from in [0, 40, 7, 90, 3, 0] {
+            for gone in left.iter().skip(from).take(37).cloned().collect::<Vec<_>>() {
+                match v.remove(folder, &gone) {
+                    Ok(()) => left.retain(|n| *n != gone),
+                    Err(e) if journal => panic!("{cluster}: {e}"),
+                    Err(_) => refused += 1,
+                }
+            }
+            whole(
+                &mut v,
+                folder,
+                &left,
+                &format!("{cluster}, {journal}, {} left", left.len()),
+            );
+        }
+        if journal {
+            left.drain(..).for_each(|gone| v.remove(folder, &gone).unwrap());
+        }
+        assert!(journal || refused > 0);
+        v.sync().unwrap();
+        let report = fsck::check_io(&mut v.disk).unwrap();
+        assert!(
+            report.findings.is_empty(),
+            "{cluster}, {journal}: {:?}",
+            report.findings
+        );
     }
-    v.sync().unwrap();
-    let report = fsck::check_io(&mut v.disk).unwrap();
-    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+/// After a cut a block may be left that nothing leads to. With old copies of names it is no reason to keep the last
+/// file for ever; with a name of a file that is there and is seen nowhere else it stays.
+#[test]
+fn a_block_nothing_leads_to_is_looked_into() {
+    for hidden in [false, true] {
+        let mut v = volume(4096);
+        let folder = v.create(ROOT, "папка", true).unwrap();
+        let other = v.create(ROOT, "другая", true).unwrap();
+        let name = |i: usize| format!("{i:04}{}", "я".repeat(60));
+        for i in 0..60 {
+            v.create(folder, &name(i), false).unwrap();
+        }
+        v.sync().unwrap();
+        // The way to the first block of the list is lost, and the block with its names is still there.
+        let record = folder & 0xffff_ffff_ffff;
+        let all = idx_block::load_for_directory_io(&mut v.disk, record).unwrap();
+        let first = all.tree_block_vcns(&mut v.disk).unwrap()[0];
+        let block = idx_block::read_indx_block_io(&mut v.disk, &all, first).unwrap();
+        let mut names = Vec::new();
+        index_io::collect_indx_block_entries(&block, &mut names).unwrap();
+        for i in 0..60 {
+            v.remove(folder, &name(i)).unwrap();
+        }
+        // The folder is as a new one. Again a list, and a block of it nothing leads to.
+        for i in 0..60 {
+            v.create(folder, &name(i), false).unwrap();
+        }
+        let all = idx_block::load_for_directory_io(&mut v.disk, record).unwrap();
+        let used = all.allocated_block_vcns();
+        let spare = (0..all.data_length / 4096).find(|vcn| !used.contains(vcn));
+        let Some(spare) = spare else {
+            panic!("no block to spare")
+        };
+        let lost = v.create(other, "потерянный", false).unwrap();
+        let mut copy = idx_block::read_indx_block_io(&mut v.disk, &all, used[0]).unwrap();
+        copy[0x10..0x18].copy_from_slice(&spare.to_le_bytes());
+        let at = 0x18 + u32::from_le_bytes(copy[0x18..0x1C].try_into().unwrap()) as usize;
+        if hidden {
+            copy[at..at + 8].copy_from_slice(&lost.to_le_bytes());
+            let units: Vec<u8> = "потерянный".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            copy[at + 0x50] = 10;
+            copy[at + 0x52..at + 0x52 + units.len()].copy_from_slice(&units);
+            mft_io::update_mft_record_io(&mut v.disk, lost & 0xffff_ffff_ffff, |r| {
+                let a = attr_io::find_attribute(r, AttrType::FileName, None).unwrap();
+                let start = attr_io::resident_value_start(&a).unwrap();
+                r[start..start + 8].copy_from_slice(&folder.to_le_bytes());
+                Ok(())
+            })
+            .unwrap();
+        }
+        put_block(&mut v, &all, spare, &copy);
+        mft_io::update_mft_record_io(&mut v.disk, record, |r| {
+            let a = attr_io::find_attribute(r, AttrType::Bitmap, Some("$I30")).unwrap();
+            let start = attr_io::resident_value_start(&a).unwrap();
+            r[start + spare as usize / 8] |= 1 << (spare % 8);
+            Ok(())
+        })
+        .unwrap();
+        for i in 0..59 {
+            v.remove(folder, &name(i)).unwrap();
+        }
+        assert_eq!(v.remove(folder, &name(59)).is_err(), hidden, "the last file");
+    }
+}
+
+/// A block written whole, with the marks of its sectors.
+fn put_block(v: &mut Volume<Ram>, all: &idx_block::IndexAllocation, vcn: u64, clean: &[u8]) {
+    let mut b = clean.to_vec();
+    let marks = u16::from_le_bytes([b[4], b[5]]) as usize;
+    for i in 1..=b.len() / 512 {
+        let end = [b[512 * i - 2], b[512 * i - 1]];
+        b[marks + 2 * i..marks + 2 * i + 2].copy_from_slice(&end);
+        let mark = [b[marks], b[marks + 1]];
+        b[512 * i - 2..512 * i].copy_from_slice(&mark);
+    }
+    let at = idx_block::vcn_to_disk_offset(all, vcn, v.disk.size()).unwrap();
+    v.disk.write_all_at(at, &b).unwrap();
 }
 
 /// Without a journal that takes the whole list the removal is refused: a power cut in the middle would lose names.

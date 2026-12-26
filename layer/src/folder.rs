@@ -97,6 +97,12 @@ fn is_named<R: Raw>(d: &mut Disk<R>, record: u64, folder: u64, name: &str) -> Re
         .any(|n| n.name == name && n.parent_reference & RECORD == folder))
 }
 
+/// Whether there is such a file, used for the `uses`th time, and it has this name in this folder.
+pub fn knows<R: Raw>(d: &mut Disk<R>, record: u64, uses: u16, folder: u64, name: &str) -> Result<bool> {
+    let id = record | u64::from(uses) << 48;
+    Ok(id_of(d, record).is_ok_and(|now| now == id) && is_named(d, record, folder, name)?)
+}
+
 /// Whether the name is left from a file whose record, used for the `uses`th time, another one has by now.
 pub fn is_old<R: Raw>(d: &mut Disk<R>, record: u64, uses: u16, folder: u64, name: &str) -> Result<bool> {
     // The folder is searched only for a name the file does not know: a folder may be long.

@@ -9271,10 +9271,18 @@ impl NonresidentIndexBitmap {
     fn write_io<T: BlockIo + ?Sized>(&self, io: &mut T, bytes: &[u8]) -> Result<(), Error> {
         let mut value = bytes.to_vec();
         value.resize(self.allocated as usize, 0);
-        for (vcn, chunk) in value.chunks(self.cluster_size as usize).enumerate() {
-            let lcn = crate::data_runs::vcn_to_lcn(&self.runs, vcn as u64)
+        // Only the sectors that change: a host may let a write as long as a
+        // large cluster past its queue, and then it cannot be undone.
+        let mut there = [0; 512];
+        for (i, chunk) in value.chunks(512).enumerate() {
+            let at = i as u64 * 512;
+            let lcn = crate::data_runs::vcn_to_lcn(&self.runs, at / self.cluster_size)
                 .ok_or(Error::io("index bitmap VCN is not mapped"))?;
-            io.write_all_at(lcn * self.cluster_size, chunk)?;
+            let at = lcn * self.cluster_size + at % self.cluster_size;
+            io.read_exact_at(at, &mut there[..chunk.len()])?;
+            if there[..chunk.len()] != *chunk {
+                io.write_all_at(at, chunk)?;
+            }
         }
         Ok(())
     }
