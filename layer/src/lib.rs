@@ -6,6 +6,7 @@ pub mod disk;
 pub mod extras;
 mod folder;
 pub mod format;
+mod index;
 pub mod journal;
 pub mod look;
 pub mod names;

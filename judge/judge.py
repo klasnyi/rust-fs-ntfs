@@ -190,6 +190,7 @@ def s_ops(w):
             if i < 2: w.rm(k)
             else: w.mv(k, 'Windows/приехал ' + k.split('/')[1])
     d = files('o', [777], 'x')
+    w.empty = ['Опустевшая', 'Разъехавшаяся']
     w('put', os.path.join(d, 'x'), '/Опустевшая и снова нет/новый.txt')
     w.model['Опустевшая и снова нет/новый.txt'] = digest(os.path.join(d, 'x'))
     w('mkdir', '/Другая')
@@ -211,6 +212,28 @@ def s_ops(w):
     w('patch', '/правка.bin', '6000000', os.path.join(d, '1')); big += bytes(1_000_000) + bit
     w('cut', '/правка.bin', '3000001')
     w.model['правка.bin'] = hashlib.sha256(big[:3_000_001]).hexdigest()
+
+
+def holes(w, name, count, more=()):
+    """Files with names of any length, and neighbours among them removed: no block of the list may stay empty."""
+    d = os.path.join(SRC, 'h' + str(len(w.lines)))
+    os.makedirs(d)
+    for i in range(count):
+        with open(os.path.join(d, R.choice('абвгдеИ') + R.choice('абвгдез') + f'{i:04}' + 'я' * R.choice([0, 3, 10, 60, 120])), 'wb') as f: f.write(R.randbytes(R.randrange(20, 700)))
+    if name in ('Windows',):
+        for f in sorted(os.listdir(d)): w('put', os.path.join(d, f), f'/{name}/{f}')
+        w.model |= want(d, name)
+    else: w.put(d, name)
+    left = sorted([k for k in w.model if k.startswith(name + '/')])
+    for _ in range(R.randrange(3, 9)):
+        at = R.randrange(len(left))
+        for k in left[at:at + R.randrange(5, 50)]: w.rm(k)
+        left = [k for k in left if k in w.model]
+        if not left: break
+
+
+def s_holes(w):
+    for q in range(14): holes(w, f'Дыры {q} ' + 'д' * R.choice([0, 0, 60]), R.randrange(20, 260))
 
 
 def s_short(w):
@@ -467,6 +490,7 @@ def s_cut(w):
     for f in sorted(os.listdir(more)): w('put', os.path.join(more, f), '/Windows/' + f)
     w.model |= want(more, 'Windows')
     for k in names[100:200]: w.mv(k, 'Папка/' + k[8:])
+    holes(w, 'Windows', 60)
     w('mv', '/Новое', '/Папка/Внутри')
     for k in [k for k in w.model if k.startswith('Новое/')]: w.model['Папка/Внутри/' + k[6:]] = w.model.pop(k)
 
@@ -604,6 +628,7 @@ def main(stand, name, cluster='4096', sector='512'):
     v = attach('ReadOnly')
     c1 = run('chkdsk', v)
     got = tree(v + '\\')
+    for e in getattr(w, 'empty', []): assert os.listdir(f'{v}\\{e}') == [], f'{e} is not an empty folder'
     extras = extras_in_windows(w, v) if name in ('extras', 'packed') else []
     detach()
     v = attach('ReadWrite')

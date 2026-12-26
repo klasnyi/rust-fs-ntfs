@@ -1,7 +1,8 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::folder::{drop_short_name, has_moved, id_of, last, settle, show_dates};
+use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
+use crate::index::settle;
 use crate::journal::Journal;
 use crate::names::{from_disk, to_disk};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -76,7 +77,7 @@ pub struct Volume<R: Raw> {
     /// The volume is marked "not closed" while this is true.
     marked: bool,
     /// The disk failed in the middle of a change: the mark stays for good.
-    broken: bool,
+    pub(crate) broken: bool,
     /// Free clusters when the disk was opened, once somebody has asked.
     free: Option<i64>,
     /// The folder and the name of every item in use; the engine finds items by path.
@@ -384,7 +385,7 @@ impl<R: Raw> Volume<R> {
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
         let (path, id) = self.at(folder, name)?;
         let record = self.record(id)?;
-        self.change(|d| {
+        self.change_in(&[folder], last(&path), |d| {
             remove(d, &path, record)?;
             if id_of(d, record).is_ok_and(|same| same == id) {
                 // It has other names.
@@ -463,7 +464,7 @@ impl<R: Raw> Volume<R> {
         // As long as the name itself: the engine can always change one for the other. The file in
         // the way goes only when the new one is in place, so what it frees is not needed at once.
         let aside = "\u{E0F0}".repeat(new.encode_utf16().count());
-        self.change(|d| {
+        self.change_in(&[folder, to], last(&from), |d| {
             drop_short_name(d, &from, record)?;
             if let Some(old) = gone {
                 go(d, &from, &aside)?;
@@ -474,6 +475,7 @@ impl<R: Raw> Volume<R> {
             }
             has_moved(d, record, (folder, last(&from)), Some((to, new)))?;
             settle(d, folder)?;
+            settle(d, to)?;
             show_dates(d, record)
         })?;
         self.items.insert(id, (to, new.to_string()));

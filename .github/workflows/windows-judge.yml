@@ -43,6 +43,8 @@ jobs:
           - { scenario: ops, cluster: 4096 }
           - { scenario: ops, cluster: 65536 }
           - { scenario: ops, cluster: 4096, sector: 4096 }
+          - { scenario: holes, cluster: 4096 }
+          - { scenario: holes, cluster: 65536 }
           - { scenario: short, cluster: 4096 }
           - { scenario: folder, cluster: 4096 }
           - { scenario: folder, cluster: 65536 }
