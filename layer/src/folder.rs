@@ -43,6 +43,22 @@ impl<R: Raw> Volume<R> {
     }
 }
 
+/// The name at the end of a path.
+pub fn last(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+pub fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
+    if record == ROOT {
+        return Ok(ROOT);
+    }
+    let (_, bytes) = mft_io::read_mft_record_io(disk, record)?;
+    if mft_io::record_flags(&bytes) & mft_io::MFT_FLAG_IN_USE == 0 {
+        return Err(Error::not_found("the file is gone"));
+    }
+    Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
+}
+
 /// Some disks give every file a second, short name (8.3); it goes with the name it shortens. Without
 /// it the folder is in another order, and the path may lead to a name in other letters.
 pub fn drop_short_name<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
@@ -57,6 +73,20 @@ fn twins(path: &str) -> Error {
     Error::refused(format!(
         "another name differs from '{path}' only in the size of letters"
     ))
+}
+
+/// A path is looked up again and again while the folders change under it, and may lead to a name in
+/// other letters. So afterwards the file itself has to know: it has lost the name it had in a
+/// folder, and has got the one meant for it. An error here undoes the whole change.
+pub fn has_moved<R: Raw>(d: &mut Disk<R>, record: u64, from: (Id, &str), to: Option<(Id, &str)>) -> Result<()> {
+    let got = match to {
+        Some((folder, name)) => is_named(d, record, folder & RECORD, name)?,
+        None => true,
+    };
+    if !got || to != Some(from) && is_named(d, record, from.0 & RECORD, from.1)? {
+        return Err(twins(from.1));
+    }
+    Ok(())
 }
 
 /// Whether the file itself knows this name in this folder, to the letter.

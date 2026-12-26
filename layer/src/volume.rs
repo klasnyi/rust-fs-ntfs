@@ -1,7 +1,7 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::folder::{drop_short_name, show_dates};
+use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
 use crate::journal::Journal;
 use crate::names::{from_disk, to_disk};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -63,17 +63,6 @@ fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
     let place = |r: &DataRun| r.lcn.map(|l| (l * params.cluster_size, r.length * params.cluster_size));
     let log: Option<Vec<_>> = runs.iter().map(place).collect();
     Ok(log.and_then(|log| Journal::new(log, disk.sector())))
-}
-
-fn id_of<R: Raw>(disk: &mut Disk<R>, record: u64) -> Result<Id> {
-    if record == ROOT {
-        return Ok(ROOT);
-    }
-    let (_, bytes) = mft_io::read_mft_record_io(disk, record)?;
-    if mft_io::record_flags(&bytes) & mft_io::MFT_FLAG_IN_USE == 0 {
-        return Err(Error::not_found("the file is gone"));
-    }
-    Ok(record | u64::from(mft_io::record_sequence(&bytes)) << 48)
 }
 
 fn remove<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
@@ -310,8 +299,7 @@ impl<R: Raw> Volume<R> {
 
     pub fn find(&mut self, folder: Id, name: &str) -> Result<Id> {
         let (path, id) = self.at(folder, name)?;
-        let name = path.rsplit('/').next().unwrap_or_default();
-        self.items.insert(id, (folder, name.into()));
+        self.items.insert(id, (folder, last(&path).into()));
         Ok(id)
     }
 
@@ -396,7 +384,14 @@ impl<R: Raw> Volume<R> {
     pub fn remove(&mut self, folder: Id, name: &str) -> Result<()> {
         let (path, id) = self.at(folder, name)?;
         let record = self.record(id)?;
-        self.change(|d| remove(d, &path, record))?;
+        self.change(|d| {
+            remove(d, &path, record)?;
+            match id_of(d, record) {
+                // It has other names.
+                Ok(same) if same == id => has_moved(d, record, (folder, last(&path)), None),
+                _ => Ok(()),
+            }
+        })?;
         self.forget(id);
         self.remember(id)
     }
@@ -477,6 +472,7 @@ impl<R: Raw> Volume<R> {
             } else {
                 go(d, &from, new)?;
             }
+            has_moved(d, record, (folder, last(&from)), Some((to, new)))?;
             show_dates(d, record)
         })?;
         self.items.insert(id, (to, new.to_string()));

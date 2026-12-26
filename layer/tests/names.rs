@@ -617,3 +617,84 @@ fn a_file_with_a_short_name_goes_and_not_its_twin() {
     }
     assert!(refused > 0, "no folder came out as it has to be for this");
 }
+
+/// The same with the folder a file goes to: there are two in other letters, and the short name of the file stood behind them.
+#[test]
+fn a_file_moves_to_its_folder_and_not_to_the_twin() {
+    let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let place = |b: &[u8], name: &[u8]| b.windows(name.len()).position(|w| w == name);
+    let (file, short) = ("My Docs backup.txt", "MYDOCS~1.TXT");
+    let mut refused = 0;
+    for (before, letters) in (0..40).flat_map(|n| [(n, 1), (n, 30), (n, 60), (n, 90)]) {
+        let mut v = volume();
+        for i in 0..before {
+            v.create(DIR, &format!("A{i:03} {}", "x".repeat(letters)), false)
+                .unwrap();
+        }
+        let id = v.create(DIR, file, false).unwrap();
+        let folders = ["mydocr", "MyDocs"].map(|n| v.create(DIR, n, true).unwrap());
+        v.link(DIR, file, DIR, short).unwrap();
+        for i in 0..40 {
+            v.create(DIR, &format!("z{i:03} {}", "x".repeat(letters)), false)
+                .unwrap();
+        }
+        let twin = |b: &mut [u8]| {
+            if let Some(at) = place(b, &units("mydocr")) {
+                b[at..at + 12].copy_from_slice(&units("mydocs"));
+            }
+        };
+        let kinds = |b: &mut [u8]| {
+            for (name, kind) in [(file, 1), (short, 2)] {
+                if let Some(at) = place(b, &units(name)) {
+                    b[at - 1] = kind;
+                }
+            }
+        };
+        for (id, change) in [(folders[0], &twin as &dyn Fn(&mut [u8])), (id, &kinds)] {
+            let put = |b: &mut [u8]| {
+                change(b);
+                Ok(())
+            };
+            mft_io::update_mft_record_io(&mut v.disk, id & 0xffff_ffff_ffff, put).unwrap();
+            everywhere(&mut v, change);
+        }
+        v.forget_all(); // the names have changed
+        for to in folders {
+            v.recall(&[DIR, to]).unwrap();
+            let done = v.rename(DIR, file, to, "new", false);
+            let there = folders.map(|f| seen(&mut v, f).len());
+            let want = folders.map(|f| (done.is_ok() && f == to) as usize);
+            assert_eq!(there, want, "{before}, {letters}: {done:?}");
+            assert_eq!(seen(&mut v, DIR).iter().any(|i| i.1 == id), done.is_err());
+            if done.is_ok() {
+                break;
+            }
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "no folder came out as it has to be for this");
+}
+
+/// One file with two names in other letters: the name that was asked for goes, or none.
+#[test]
+fn of_two_links_in_other_letters_the_right_one_goes_or_none() {
+    for (ask, stays) in [("Aa", "aA"), ("aA", "Aa")] {
+        for step in ["remove", "rename"] {
+            let mut v = volume();
+            v.create(DIR, "Aa", false).unwrap();
+            v.link(DIR, "Aa", DIR, "aB").unwrap();
+            write_name(&mut v, "aB", "aA");
+            let done = match step {
+                "remove" => v.remove(DIR, ask),
+                _ => v.rename(DIR, ask, ROOT, "moved", false),
+            };
+            let now: Vec<_> = seen(&mut v, DIR).into_iter().map(|i| i.0).collect();
+            assert!(now.contains(&stays.to_string()), "{step} {ask}: {now:?}, {done:?}");
+            assert_eq!(
+                now.contains(&ask.to_string()),
+                done.is_err(),
+                "{step} {ask}: {now:?}, {done:?}"
+            );
+        }
+    }
+}
