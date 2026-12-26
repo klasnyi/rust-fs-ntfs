@@ -56,7 +56,8 @@ def digest(p):
 
 def tree(root):
     out = {}
-    for d, ds, fs in os.walk(root):
+    def fail(e): raise e  # a folder that does not open must not be left out in silence
+    for d, ds, fs in os.walk(root, onerror=fail):
         ds[:] = [x for x in ds if x not in ('System Volume Information', '$RECYCLE.BIN')]
         for f in fs:
             p = os.path.join(d, f)
@@ -182,6 +183,15 @@ def s_ops(w):
         k = f'Windows/Из Windows {a:03}.bin'
         w.gone.add(w.model.pop(b))
         w.mv(k, b)
+    # Folders that lose every file, by removal and by a move; one of them gets a new one.
+    for i, name in enumerate(('Опустевшая', 'Опустевшая и снова нет', 'Разъехавшаяся')):
+        w.put(files(f'o{i}', [R.randrange(9000) for _ in range(14)], 'Файл с именем подлиннее {:02}.txt'), name)
+        for k in [k for k in w.model if k.startswith(name + '/')]:
+            if i < 2: w.rm(k)
+            else: w.mv(k, 'Windows/приехал ' + k.split('/')[1])
+    d = files('o', [777], 'x')
+    w('put', os.path.join(d, 'x'), '/Опустевшая и снова нет/новый.txt')
+    w.model['Опустевшая и снова нет/новый.txt'] = digest(os.path.join(d, 'x'))
     w('mkdir', '/Другая')
     w.mv('Windows/Из Windows 045.bin', 'Другая/замена с длинным именем.bin')
     w.gone.add(w.model.pop('Другая/замена с длинным именем.bin'))

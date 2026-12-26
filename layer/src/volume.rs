@@ -1,7 +1,7 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
+use crate::folder::{drop_short_name, has_moved, id_of, last, settle, show_dates};
 use crate::journal::Journal;
 use crate::names::{from_disk, to_disk};
 use fs_ntfs::attr_io::{self, AttrType};
@@ -386,11 +386,11 @@ impl<R: Raw> Volume<R> {
         let record = self.record(id)?;
         self.change(|d| {
             remove(d, &path, record)?;
-            match id_of(d, record) {
+            if id_of(d, record).is_ok_and(|same| same == id) {
                 // It has other names.
-                Ok(same) if same == id => has_moved(d, record, (folder, last(&path)), None),
-                _ => Ok(()),
+                has_moved(d, record, (folder, last(&path)), None)?;
             }
+            settle(d, folder)
         })?;
         self.forget(id);
         self.remember(id)
@@ -473,6 +473,7 @@ impl<R: Raw> Volume<R> {
                 go(d, &from, new)?;
             }
             has_moved(d, record, (folder, last(&from)), Some((to, new)))?;
+            settle(d, folder)?;
             show_dates(d, record)
         })?;
         self.items.insert(id, (to, new.to_string()));

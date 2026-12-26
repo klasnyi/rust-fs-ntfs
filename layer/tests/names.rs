@@ -698,3 +698,67 @@ fn of_two_links_in_other_letters_the_right_one_goes_or_none() {
         }
     }
 }
+
+/// macOS does not open a folder whose list is an empty block (seen 26.12.2026): with the last file gone it has to be as a new one.
+#[test]
+fn a_folder_left_without_files_is_as_a_new_one() {
+    let shape = |v: &mut Volume<Ram>, folder: Id| {
+        let (_, r) = mft_io::read_mft_record_io(&mut v.disk, folder & 0xffff_ffff_ffff).unwrap();
+        let parts: Vec<_> = attr_io::iter_attributes(&r)
+            .filter(|a| a.type_code > AttrType::FileName as u32)
+            .map(|a| r[a.attr_offset..a.attr_offset + a.attr_length].to_vec())
+            .collect();
+        parts
+    };
+    for (files, attribute) in [(1, 0), (8, 0), (40, 0), (40, 300), (300, 0), (2000, 0)] {
+        for step in ["remove", "move", "replace"] {
+            let mut v = volume();
+            let other = v.create(ROOT, "другая", true).unwrap();
+            for i in 0..files {
+                v.create(other, &format!("место для файла {i}"), false).unwrap();
+            }
+            let folder = v.create(ROOT, "папка с файлами", true).unwrap();
+            if attribute > 0 {
+                v.set_attribute(folder, "tag", Some(&vec![1; attribute])).unwrap();
+            }
+            v.sync().unwrap();
+            let new = shape(&mut v, folder);
+            for i in 0..files {
+                v.create(folder, &format!("файл {i}"), false).unwrap();
+            }
+            for i in 0..files {
+                let name = format!("файл {i}");
+                match step {
+                    "remove" => v.remove(folder, &name),
+                    "move" => v.rename(folder, &name, DIR, &name, false),
+                    _ => v.rename(folder, &name, other, &format!("место для файла {i}"), true),
+                }
+                .unwrap();
+            }
+            assert_eq!(shape(&mut v, folder), new, "{files}, {step}");
+            v.sync().unwrap();
+            let report = fsck::check_io(&mut v.disk).unwrap();
+            assert!(report.findings.is_empty(), "{files}, {step}: {:?}", report.findings);
+            // Once more, and once more nothing: not a block is lost.
+            let free = v.info().unwrap().free;
+            for i in 0..files {
+                v.create(folder, &format!("снова {i}"), false).unwrap();
+            }
+            assert_eq!(seen(&mut v, folder).len(), files as usize);
+            let report = fsck::check_io(&mut v.disk).unwrap();
+            assert!(
+                report.findings.is_empty(),
+                "{files}, {step}, again: {:?}",
+                report.findings
+            );
+            for i in 0..files {
+                v.remove(folder, &format!("снова {i}")).unwrap();
+            }
+            v.sync().unwrap();
+            assert!(
+                step == "move" || v.info().unwrap().free == free,
+                "{files}, {step}: blocks are lost"
+            );
+        }
+    }
+}

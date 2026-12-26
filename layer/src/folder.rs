@@ -2,10 +2,11 @@
 
 use crate::disk::{Disk, Raw};
 use crate::volume::{Id, Result, Volume, ROOT};
+use fs_ntfs::attr_io::AttrType;
 use fs_ntfs::error::Error;
 use fs_ntfs::idx_block::{self, IndexAllocation};
 use fs_ntfs::index_io::{self, IndexEntryLocation};
-use fs_ntfs::{mft_io, read, write};
+use fs_ntfs::{attr_io, attr_resize, bitmap, mft_io, read, write};
 
 const RECORD: u64 = 0xffff_ffff_ffff;
 
@@ -154,6 +155,54 @@ fn entry<R: Raw>(d: &mut Disk<R>, folder: u64, record: u64, name: &str) -> Resul
         }
     }
     Ok(None)
+}
+
+/// A folder whose last file is gone gets the shape of a new one. The engine leaves it a list that
+/// is an empty block, and macOS does not open such a folder at all (seen 26.12.2026).
+pub fn settle<R: Raw>(d: &mut Disk<R>, folder: Id) -> Result<()> {
+    let folder = folder & RECORD;
+    let (_, r) = mft_io::read_mft_record_io(d, folder)?;
+    let flags = index_io::index_root_flags(&r).unwrap_or(0);
+    if flags & index_io::IH_FLAG_HAS_SUBNODES == 0 || index_io::index_root_has_real_entries(&r)? {
+        return Ok(());
+    }
+    if attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some() {
+        // shortcut: a list in several records stays as it is, when a folder that large is emptied for real.
+        return Ok(());
+    }
+    let all = idx_block::load_for_directory_io(d, folder)?;
+    let mut left = Vec::new();
+    for vcn in all.tree_block_vcns(d)? {
+        index_io::collect_indx_block_entries(&idx_block::read_indx_block_io(d, &all, vcn)?, &mut left)?;
+    }
+    if !left.is_empty() {
+        return Ok(());
+    }
+    mft_io::update_mft_record_io(d, folder, |r| {
+        for kind in [AttrType::IndexAllocation, AttrType::Bitmap] {
+            if let Some(a) = attr_io::find_attribute(r, kind, Some("$I30")) {
+                let used = u32::from_le_bytes([r[0x18], r[0x19], r[0x1A], r[0x1B]]) as usize;
+                r.copy_within(a.attr_offset + a.attr_length..used, a.attr_offset);
+                r[used - a.attr_length..used].fill(0);
+                r[0x18..0x1C].copy_from_slice(&((used - a.attr_length) as u32).to_le_bytes());
+            }
+        }
+        let root = attr_io::find_attribute(r, AttrType::IndexRoot, Some("$I30"));
+        let root = root.ok_or_else(|| Error::io("the folder has lost its list"))?;
+        let at = attr_io::resident_value_start(&root).ok_or_else(|| Error::io("the list of the folder"))?;
+        // What the blocks are like stays; then the head, 32 bytes with the only entry: the last one, 16 bytes long.
+        let mut empty = [0; 48];
+        empty[..16].copy_from_slice(&r[at..at + 16]);
+        for (place, value) in [(16, 16), (20, 32), (24, 32), (40, 16), (44, 2)] {
+            empty[place] = value;
+        }
+        attr_resize::set_resident_value(r, root.attr_offset, &empty)
+    })?;
+    let used = bitmap::locate_bitmap_io(d)?;
+    for (start, blocks) in all.runs.iter().filter_map(|r| r.lcn.map(|start| (start, r.length))) {
+        bitmap::free_io(d, &used, start, blocks)?;
+    }
+    Ok(())
 }
 
 /// The folders get the dates the file has now. Windows shows a folder by them until somebody opens
