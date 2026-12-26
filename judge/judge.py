@@ -214,17 +214,18 @@ def s_ops(w):
     w.model['правка.bin'] = hashlib.sha256(big[:3_000_001]).hexdigest()
 
 
-def holes(w, name, count, more=()):
+def holes(w, name, count):
     """Files with names of any length, and neighbours among them removed: no block of the list may stay empty."""
     d = os.path.join(SRC, 'h' + str(len(w.lines)))
     os.makedirs(d)
     for i in range(count):
         with open(os.path.join(d, R.choice('абвгдеИ') + R.choice('абвгдез') + f'{i:04}' + 'я' * R.choice([0, 3, 10, 60, 120])), 'wb') as f: f.write(R.randbytes(R.randrange(20, 700)))
-    if name in ('Windows',):
+    if name == 'Windows':
         for f in sorted(os.listdir(d)): w('put', os.path.join(d, f), f'/{name}/{f}')
         w.model |= want(d, name)
     else: w.put(d, name)
-    left = sorted([k for k in w.model if k.startswith(name + '/')])
+    # The files Windows has written stay, the lists of files that must not be lost begin with them.
+    left = sorted([k for k, v in w.model.items() if k.startswith(name + '/') and v not in w.old])
     for _ in range(R.randrange(3, 9)):
         at = R.randrange(len(left))
         for k in left[at:at + R.randrange(5, 50)]: w.rm(k)
@@ -233,7 +234,7 @@ def holes(w, name, count, more=()):
 
 
 def s_holes(w):
-    for q in range(14): holes(w, f'Дыры {q} ' + 'д' * R.choice([0, 0, 60]), R.randrange(20, 260))
+    for q in range(14): holes(w, f'Дыры {q}' + 'д' * R.choice([0, 0, 60]), R.randrange(20, 260))
 
 
 def s_short(w):

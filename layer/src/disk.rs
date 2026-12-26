@@ -215,6 +215,21 @@ impl<R: Raw> Disk<R> {
         self.waiting.len() * self.sector >= WAITING_LIMIT || self.changes >= room
     }
 
+    /// Whether the journal takes so many sectors more. If only what waits is in the way, that goes
+    /// to the disk first, and the operation is made again. Without a journal it takes none.
+    pub fn journal_takes(&mut self, sectors: usize) -> bool {
+        let room = self.journal.as_ref().map_or(0, |j| j.room());
+        let takes = self.changes + sectors <= room;
+        self.commit_first |= !takes && sectors <= room;
+        takes
+    }
+
+    /// Whether the operation that is going on has changed a sector for which this is true.
+    pub fn has_changed(&self, what: impl Fn(&[u8]) -> bool) -> bool {
+        let changed = self.before.iter().flat_map(HashMap::keys);
+        changed.filter_map(|at| self.waiting.get(at)).any(|w| what(&w.data))
+    }
+
     /// The sector as the engine left it: waiting here or read from the disk.
     fn sector_at(&mut self, at: u64) -> Result<Vec<u8>, String> {
         if let Some(w) = self.waiting.get(&at) {
