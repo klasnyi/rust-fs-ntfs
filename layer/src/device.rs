@@ -106,20 +106,27 @@ struct Open<R: Raw> {
 }
 
 impl<R: Raw> Open<R> {
-    /// One thing done with these items; 0 is the root of the disk.
-    fn act<const N: usize>(
-        &mut self,
-        ids: [u64; N],
-        act: impl FnOnce(&mut Volume<R>, [Id; N]) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn act(&mut self, act: impl FnOnce(&mut Volume<R>) -> Result<(), Error>) -> Result<(), Error> {
         if self.stopped {
             return Err(Error::io("the engine has stopped"));
         }
         self.stopped = true; // and stays so if the engine does not come back
-        let ids = ids.map(|id| if id == 0 { ROOT } else { id });
-        let done = self.volume.recall(&ids).and_then(|()| act(&mut self.volume, ids));
+        let done = act(&mut self.volume);
         self.stopped = false;
+        if done.is_err() {
+            // It may have failed half way through finding out where things are.
+            self.volume.forget_all();
+        }
         done
+    }
+}
+
+/// 0 is the root of the disk.
+fn item(id: u64) -> Id {
+    if id == 0 {
+        ROOT
+    } else {
+        id
     }
 }
 
@@ -180,9 +187,9 @@ pub unsafe extern "C" fn disks_list_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [folder], message, room, |v, [folder]| {
+    on(volume, message, room, |v| {
         let mut wrong = false;
-        v.look(folder, |i| match CString::new(i.name) {
+        v.look(item(folder), |i| match CString::new(i.name) {
             Ok(name) => {
                 let item = Item {
                     name: name.as_ptr(),
@@ -216,8 +223,9 @@ pub unsafe extern "C" fn disks_create_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [folder], message, room, |v, [folder]| {
-        *id = v.create(folder, text(name)?, is_folder)?;
+    on(volume, message, room, |v| {
+        v.recall(&[item(folder)])?;
+        *id = v.create(item(folder), text(name)?, is_folder)?;
         Ok(())
     })
 }
@@ -235,7 +243,7 @@ pub unsafe extern "C" fn disks_read_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [file], message, room, |v, [file]| {
+    on(volume, message, room, |v| {
         *got = v.read(file, at, std::slice::from_raw_parts_mut(to.cast(), count))?;
         Ok(())
     })
@@ -253,7 +261,8 @@ pub unsafe extern "C" fn disks_write_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [file], message, room, |v, [file]| {
+    on(volume, message, room, |v| {
+        v.recall(&[file])?;
         v.write(file, at, std::slice::from_raw_parts(from.cast(), count))
     })
 }
@@ -274,7 +283,7 @@ pub unsafe extern "C" fn disks_date_ntfs(
         modification: Some(to_disk(modified)),
         ..Default::default()
     };
-    on(volume, [id], message, room, |v, [id]| v.set_times(id, times))
+    on(volume, message, room, |v| v.set_times(item(id), times))
 }
 
 /// # Safety
@@ -287,8 +296,9 @@ pub unsafe extern "C" fn disks_remove_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [folder], message, room, |v, [folder]| {
-        v.remove(folder, text(name)?)
+    on(volume, message, room, |v| {
+        v.recall(&[item(folder)])?;
+        v.remove(item(folder), text(name)?)
     })
 }
 
@@ -305,8 +315,9 @@ pub unsafe extern "C" fn disks_move_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [folder, to], message, room, |v, [folder, to]| {
-        v.rename(folder, text(name)?, to, text(new)?, replace)
+    on(volume, message, room, |v| {
+        v.recall(&[item(folder), item(to)])?;
+        v.rename(item(folder), text(name)?, item(to), text(new)?, replace)
     })
 }
 
@@ -319,7 +330,7 @@ pub unsafe extern "C" fn disks_free_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    on(volume, [], message, room, |v, []| {
+    on(volume, message, room, |v| {
         *free = v.info()?.free;
         Ok(())
     })
@@ -329,14 +340,14 @@ pub unsafe extern "C" fn disks_free_ntfs(
 /// As for all.
 #[no_mangle]
 pub unsafe extern "C" fn disks_sync_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
-    on(volume, [], message, room, |v, []| v.sync())
+    on(volume, message, room, |v| v.sync())
 }
 
 /// # Safety
 /// `volume` is not used after this, whatever the answer is.
 #[no_mangle]
 pub unsafe extern "C" fn disks_close_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
-    let done = on(volume, [], message, room, |v, []| v.close());
+    let done = on(volume, message, room, |v| v.close());
     drop(Box::from_raw(volume.cast::<Open<Device>>()));
     done
 }
@@ -346,15 +357,14 @@ unsafe fn text<'a>(name: *const c_char) -> Result<&'a str, Error> {
     name.map_err(|_| Error::invalid("the name is not UTF-8"))
 }
 
-unsafe fn on<const N: usize>(
+unsafe fn on(
     volume: *mut c_void,
-    ids: [u64; N],
     message: *mut c_char,
     room: usize,
-    act: impl FnOnce(&mut Volume<Device>, [Id; N]) -> Result<(), Error>,
+    act: impl FnOnce(&mut Volume<Device>) -> Result<(), Error>,
 ) -> c_int {
     let open = &mut *volume.cast::<Open<Device>>();
-    guard(message, room, || open.act(ids, act))
+    guard(message, room, || open.act(act))
 }
 
 unsafe fn work(
@@ -425,20 +435,20 @@ mod tests {
     #[test]
     fn after_the_engine_has_stopped_nothing_goes_to_the_disk() {
         let (mut o, r) = open();
-        o.act([0], |v, [root]| v.create(root, "a", false).map(|_| ())).unwrap();
+        o.act(|v| v.create(ROOT, "a", false).map(|_| ())).unwrap();
         let was = r.0.lock().unwrap().clone();
         let mut message = [0; 64];
         let done = unsafe {
             guard(message.as_mut_ptr(), message.len(), || {
-                o.act([0], |v, [root]| {
-                    v.create(root, "b", false)?;
+                o.act(|v| {
+                    v.create(ROOT, "b", false)?;
                     panic!("as if the engine had an error in it")
                 })
             })
         };
         assert_eq!(done, libc::EIO);
-        assert!(o.act([], |v, []| v.sync()).is_err());
-        assert!(o.act([], |v, []| v.close()).is_err(), "it must not be called closed");
+        assert!(o.act(|v| v.sync()).is_err());
+        assert!(o.act(|v| v.close()).is_err(), "it must not be called closed");
         assert!(*r.0.lock().unwrap() == was);
     }
 

@@ -4,6 +4,7 @@
 pub mod device;
 pub mod disk;
 pub mod extras;
+mod folder;
 pub mod format;
 pub mod journal;
 pub mod look;

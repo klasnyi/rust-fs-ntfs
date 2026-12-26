@@ -11,17 +11,18 @@ int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const
 /// Another name for the NTFS volume on the open partition, its files stay.
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
 
-/// Opens an NTFS partition past macOS; without `writable` nothing is written. EPERM: the disk may be read, but not written
-/// to, as Windows has not closed it or sleeps and will come back to it. `fd` has to stay open until `disks_close_ntfs`.
+/// Opens an NTFS partition past macOS; without `writable` nothing is written. EPERM: the disk may only be read. Windows or
+/// this app has not closed it, or Windows sleeps and will come back to it, or what would tell of that cannot be read. `fd` has to stay open until `disks_close_ntfs`.
 /// All that follow are called one at a time, and not from inside of `each`.
 int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, char *message, size_t room);
 
-/// Everything is on the disk, and the disk is marked as closed. Whatever the answer is, `volume` is not there any more.
+/// Everything is on the disk, and the disk is marked as closed. After any failure of the disk it is not, and that is EIO.
+/// Whatever the answer is, `volume` is not there any more.
 int disks_close_ntfs(void *volume, char *message, size_t room);
 
 struct disks_item {
     const char *name;
-    /// Leads to this very item as long as it is there, and never to another one. 0 is the root of the disk.
+    /// Leads to this very item as long as it is there, and never to another one: ENOENT. 0 is the root of the disk.
     uint64_t id;
     uint64_t size;
     /// Nanoseconds since 1970.
@@ -33,7 +34,8 @@ struct disks_item {
     int streams;
 };
 
-/// Calls back for every name in the folder.
+/// Calls back for every name in the folder. Two names may differ only in the size of letters, Linux makes such files. Only one of
+/// them can be worked with by its name, a change to the other one is refused with EPERM.
 int disks_list_ntfs(void *volume, uint64_t folder, void *context,
                     void (*each)(void *context, const struct disks_item *item), char *message, size_t room);
 

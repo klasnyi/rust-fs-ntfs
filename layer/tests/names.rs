@@ -2,7 +2,7 @@
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::error::Kind;
-use fs_ntfs::{fsck, index_io, mft_io, mkfs, write};
+use fs_ntfs::{fsck, idx_block, index_io, mft_io, mkfs, write};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::volume::{Id, Volume, ROOT};
 
@@ -320,4 +320,178 @@ fn a_folder_with_names_of_all_lengths_refuses_nothing() {
         refused.len(),
         &refused[..refused.len().min(5)]
     );
+}
+
+/// Another name of the same length, put there past the engine, as Linux makes one.
+fn write_name(v: &mut Volume<Ram>, name: &str, new: &str) {
+    let record = v.find(DIR, name).unwrap() & 0xffff_ffff_ffff;
+    let bytes = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let (old, new) = (bytes(name), bytes(new));
+    let change = |r: &mut [u8]| {
+        let at = r.windows(old.len()).position(|w| w == old).expect("the name is there");
+        r[at..at + new.len()].copy_from_slice(&new);
+        Ok(())
+    };
+    mft_io::update_mft_record_io(&mut v.disk, record, change).unwrap();
+    mft_io::update_mft_record_io(&mut v.disk, DIR & 0xffff_ffff_ffff, change).unwrap();
+}
+
+fn seen(v: &mut Volume<Ram>, folder: Id) -> Vec<(String, Id)> {
+    let mut all = vec![];
+    v.look(folder, |i| all.push((i.name, i.id))).unwrap();
+    all.sort();
+    all
+}
+
+fn content(v: &mut Volume<Ram>, id: Id) -> Vec<u8> {
+    let mut buf = [0; 100];
+    let n = v.read(id, 0, &mut buf).unwrap();
+    buf[..n].to_vec()
+}
+
+/// For Linux these are two files, and the engine takes the first name that is the same but for the
+/// size of letters. What was meant for one of them must never come to the other.
+#[test]
+fn of_two_names_in_other_letters_the_right_one_is_changed_or_none() {
+    let twins = || {
+        let mut v = volume();
+        for (name, is_folder) in [("Aa", false), ("aB", false), ("Da", true), ("dB", true)] {
+            let id = v.create(DIR, name, is_folder).unwrap();
+            if !is_folder {
+                v.write(id, 0, name.as_bytes()).unwrap();
+            }
+        }
+        write_name(&mut v, "aB", "aA");
+        write_name(&mut v, "dB", "dA");
+        let all = seen(&mut v, DIR);
+        assert_eq!(
+            all.iter().map(|i| &i.0[..]).collect::<Vec<_>>(),
+            ["Aa", "Da", "aA", "dA"]
+        );
+        (v, all)
+    };
+    let mut done = [0; 5];
+    for (this, other) in [(0, 2), (2, 0)] {
+        let (mut v, all) = twins();
+        let ((name, id), (_, other_id)) = (&all[this], &all[other]);
+        let was = content(&mut v, *other_id);
+        v.recall(&[*id]).unwrap();
+        done[0] += v.write(*id, 0, b"new").is_ok() as usize;
+        assert_eq!(content(&mut v, *other_id), was, "a write to {name}");
+
+        done[1] += v.set_attribute(*id, "tag", Some(b"1")).is_ok() as usize;
+        assert!(
+            v.attributes(*other_id).map_or(true, |a| a.is_empty()),
+            "an attribute of {name}"
+        );
+
+        done[2] += v.remove(DIR, name).is_ok() as usize;
+        assert!(seen(&mut v, DIR).contains(&all[other]), "{name} is removed");
+
+        let (mut v, all) = twins();
+        done[3] += v.rename(DIR, &all[this].0, ROOT, "moved", false).is_ok() as usize;
+        assert!(seen(&mut v, DIR).contains(&all[other]), "{} is moved", all[this].0);
+
+        // The second way to lose one: something new comes in its place.
+        let (mut v, all) = twins();
+        v.create(ROOT, "x", false).unwrap();
+        let _ = v.rename(ROOT, "x", DIR, &all[this].0, true);
+        assert!(seen(&mut v, DIR).contains(&all[other]), "{} is replaced", all[this].0);
+
+        let (mut v, all) = twins();
+        let (folder, other_folder) = (all[this + 1].1, all[other + 1].1);
+        v.recall(&[folder]).unwrap();
+        done[4] += v.create(folder, "inside", false).is_ok() as usize;
+        assert!(seen(&mut v, other_folder).is_empty(), "a file for {}", all[this + 1].0);
+    }
+    assert!(
+        done.iter().all(|n| *n > 0),
+        "the first of two is open to everything: {done:?}"
+    );
+}
+
+/// After a cut another system may leave a name whose record belongs to another file by now.
+#[test]
+fn an_old_name_does_not_lead_to_the_file_that_has_its_record_now() {
+    let mut v = volume();
+    let [old, photo] = ["old", "photo"].map(|n| v.create(DIR, n, false).unwrap());
+    v.write(photo, 0, b"photo").unwrap();
+    mft_io::update_mft_record_io(&mut v.disk, DIR & 0xffff_ffff_ffff, |r| {
+        let e = index_io::find_index_entry(r, "old", None).unwrap().unwrap();
+        let there = photo & 0xffff_ffff_ffff | (old >> 48) + 1 << 48;
+        r[e.record_offset..e.record_offset + 8].copy_from_slice(&there.to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
+    let all = seen(&mut v, DIR);
+    assert_eq!((&all[0].0[..], &all[1]), ("old", &("photo".to_string(), photo)));
+    let mut buf = [0; 9];
+    assert_eq!(v.read(all[0].1, 0, &mut buf).unwrap_err().kind(), Kind::NotFound);
+    v.recall(&[all[0].1]).unwrap();
+    assert!(v.write(all[0].1, 0, b"lost").is_err());
+    assert_eq!(content(&mut v, photo), b"photo");
+}
+
+/// Windows shows a folder by the copy of the dates that lies in it, until somebody opens the file.
+#[test]
+fn a_date_is_in_the_folder_too() {
+    let mut v = volume();
+    let day = |n: u64| 132_000_000_000_000_000 + n;
+    for n in 0..300 {
+        let id = v.create(DIR, &format!("файл {n}"), n % 7 == 0).unwrap();
+        v.link(DIR, &format!("файл {n}"), ROOT, &format!("ссылка {n}")).ok();
+        let times = write::FileTimes {
+            creation: Some(day(n)),
+            modification: Some(day(n) + 1),
+            ..Default::default()
+        };
+        v.set_times(id, times).unwrap();
+        if n % 10 == 1 {
+            v.rename(DIR, &format!("файл {n}"), DIR, &format!("имя {n}"), false)
+                .unwrap();
+        }
+        if n % 10 == 2 {
+            v.create(DIR, "другой", n % 7 == 0).unwrap();
+            v.rename(DIR, &format!("файл {n}"), DIR, "другой", true).unwrap();
+            v.rename(DIR, "другой", ROOT, &format!("имя {n}"), false).unwrap();
+        }
+    }
+    let up = v.create(ROOT, "папка с датой", true).unwrap();
+    v.set_times(
+        up,
+        write::FileTimes {
+            modification: Some(day(9)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut found = 0;
+    for folder in [DIR, ROOT] {
+        let record = folder & 0xffff_ffff_ffff;
+        let (_, root) = mft_io::read_mft_record_io(&mut v.disk, record).unwrap();
+        let mut nodes = vec![root];
+        let ia = idx_block::load_for_directory_io(&mut v.disk, record).unwrap();
+        for vcn in ia.tree_block_vcns(&mut v.disk).unwrap() {
+            nodes.push(idx_block::read_indx_block_io(&mut v.disk, &ia, vcn).unwrap());
+        }
+        for n in 0..300u64 {
+            for name in ["ссылка", "файл", "имя"].map(|s| format!("{s} {n}")) {
+                let entry = nodes.iter().enumerate().find_map(|(i, node)| {
+                    let e = if i == 0 {
+                        index_io::find_index_entry(node, &name, None)
+                    } else {
+                        index_io::find_entry_in_indx_block(node, &name, None)
+                    };
+                    e.unwrap().map(|e| &node[e.record_offset + 0x10..])
+                });
+                let Some(e) = entry else { continue };
+                let time = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap());
+                assert_eq!((time(0x08), time(0x10)), (day(n), day(n) + 1), "{name}");
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 500, "{found}");
+    let report = fsck::check_io(&mut v.disk).unwrap();
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }

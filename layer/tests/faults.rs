@@ -437,3 +437,26 @@ fn a_torn_record_of_the_table_itself_is_mended() {
     }
     assert!(tried > 1, "{tried}");
 }
+
+/// «Closed» is said only of a disk that has no mark: with it Windows would check the disk.
+#[test]
+fn a_disk_that_failed_is_not_called_closed() {
+    let start = empty();
+    let work = |r: &Ram| {
+        let mut v = r.open(true).unwrap();
+        let failed = v.create(ROOT, "a", false).and_then(|_| v.sync()).is_err();
+        (failed, v.close().is_ok())
+    };
+    let whole = Ram::new(start.data());
+    let writes = whole.count(|| assert_eq!(work(&whole), (false, true)));
+    let mut failures = 0;
+    for fail in 0..writes {
+        let r = Ram::new(start.data());
+        r.power(fail, true);
+        let (failed, closed) = work(&r);
+        failures += failed as usize;
+        let marked = fsck::is_dirty_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
+        assert!(!(closed && marked), "failed at {fail}");
+    }
+    assert!(failures > 3, "{failures}");
+}

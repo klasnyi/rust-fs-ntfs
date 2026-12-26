@@ -75,13 +75,4 @@ impl<R: Raw> Volume<R> {
         let name = String::from_utf16_lossy(&units);
         Ok(Some(name.split('\\').map(from_disk).collect::<Vec<_>>().join("/")))
     }
-
-    fn path_of(&mut self, id: Id) -> Result<String> {
-        self.record(id)?;
-        if id == ROOT {
-            return Ok("/".into());
-        }
-        let (up, name) = self.place(id)?;
-        self.path(*up, name)
-    }
 }
