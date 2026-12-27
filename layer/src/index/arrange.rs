@@ -28,10 +28,11 @@ pub fn number(b: &[u8], at: usize, n: usize) -> Result<u64> {
 pub fn entries(node: &[u8], head: usize) -> Result<Node> {
     let (mut all, mut at) = (Vec::new(), head + number(node, head, 4)? as usize);
     let end = head + number(node, head + 4, 4)? as usize;
+    let blocks_below = number(node, head + 12, 1)? & 1 != 0;
     loop {
         let (length, marks) = (number(node, at + 8, 2)? as usize, number(node, at + 12, 2)? as u16);
         let below = marks & BELOW != 0;
-        if length < 16 + 8 * below as usize || node.len() < at + length {
+        if length < 16 + 8 * below as usize || node.len() < at + length || below != blocks_below {
             return Err(Error::io("a damaged list of a folder"));
         }
         let own = at + length - 8 * below as usize;

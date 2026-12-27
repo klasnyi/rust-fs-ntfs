@@ -220,6 +220,54 @@ fn with_map_elsewhere(cluster: u32, name: &impl Fn(usize) -> String, files: usiz
     (v, folder)
 }
 
+/// The map of the list is said to lie where something else is, and there every bit is set.
+#[test]
+fn a_map_of_a_list_that_is_not_one_is_not_written_to() {
+    let name = |i: usize| format!("a photograph with a long name {i:05}.jpg");
+    for own in [true, false] {
+        let (mut v, folder) = with_map_elsewhere(4096, &name, 300);
+        let map = bitmap::locate_bitmap_io(&mut v.disk).unwrap();
+        let map_of = |v: &mut Volume<Ram>, record: u64, kind, name| {
+            let (_, r) = mft_io::read_mft_record_io(&mut v.disk, record).unwrap();
+            let a = attr_io::find_attribute(&r, kind, name).unwrap();
+            let at = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+            data_runs::decode_runs(&r[at..a.attr_offset + a.attr_length]).unwrap()[0]
+        };
+        // The end of the log of Windows with the very same map in it, or a place full of ones.
+        let place = if own {
+            let log = map_of(&mut v, 2, AttrType::Data, None);
+            let now = map_of(&mut v, folder & 0xffff_ffff_ffff, AttrType::Bitmap, Some("$I30"));
+            let (mut bits, place) = ([0; 4096], log.lcn.unwrap() + log.length - 1);
+            v.disk.read_exact_at(now.lcn.unwrap() * 4096, &mut bits).unwrap();
+            v.disk.write_all_at(place * 4096, &bits).unwrap();
+            place
+        } else {
+            let place = bitmap::find_free_run_io(&mut v.disk, &map, 1, 0).unwrap().unwrap();
+            bitmap::allocate_io(&mut v.disk, &map, place, 1).unwrap();
+            v.disk.write_all_at(place * 4096, &[0xFF; 4096]).unwrap();
+            place
+        };
+        mft_io::update_mft_record_io(&mut v.disk, folder & 0xffff_ffff_ffff, |r| {
+            let a = attr_io::find_attribute(r, AttrType::Bitmap, Some("$I30")).unwrap();
+            let at = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+            let run = DataRun {
+                starting_vcn: 0,
+                length: 1,
+                lcn: Some(place),
+            };
+            let told = data_runs::encode_runs(&[run]).unwrap();
+            assert!(at + told.len() <= a.attr_offset + a.attr_length);
+            r[at..at + told.len()].copy_from_slice(&told);
+            Ok(())
+        })
+        .unwrap();
+        v.sync().unwrap();
+        v.forget_all();
+        v.recall(&[folder]).unwrap();
+        assert!(v.create(folder, "new", false).is_err(), "own: {own}");
+    }
+}
+
 /// All its blocks are given back too, and a refused removal changes nothing there.
 #[test]
 fn the_map_of_a_list_may_lie_elsewhere() {

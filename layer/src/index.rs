@@ -6,13 +6,14 @@
 
 use crate::disk::{Disk, Raw};
 use crate::folder::{knows, RECORD};
-use crate::volume::{Id, Result, Volume};
+use crate::volume::{Id, Result, Volume, SHORT};
 use fs_ntfs::attr_io::{self, AttrLocation, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::{Error, Kind};
 use fs_ntfs::idx_block::{self, IndexAllocation};
 use fs_ntfs::{attr_resize, bitmap, index_io, mft_io, read};
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 mod arrange;
@@ -272,21 +273,26 @@ impl<R: Raw> Volume<R> {
                 list.nothing_hidden(d)?;
             }
             None => {
-                let (boot, r) = mft_io::read_mft_record_io(d, folder & RECORD)?;
+                let at = home(d, folder & RECORD, AttrType::IndexRoot)?;
+                let (boot, r) = mft_io::read_mft_record_io(d, at)?;
                 if let Ok((_, start)) = place(&r) {
                     // What is listed, names in their order, and how long the blocks will be when it grows.
                     let head = [0x30, 1, boot.index_block_size]
                         .map(|n| n as u32)
                         .map(u32::to_le_bytes)
                         .concat();
-                    if r[start..start + 12] != head {
+                    if r.get(start..start + 12) != Some(&head[..]) {
                         return Err(Error::io("the list of the folder is damaged"));
                     }
-                    all_from(folder & RECORD, &entries(&r, start + 16)?)?;
+                    let node = entries(&r, start + 16)?;
+                    all_from(folder & RECORD, &node)?;
+                    let mut kinds = Kinds::default();
+                    kinds.add(&node);
+                    kinds.check()?;
                 }
             }
         }
-        self.whole.insert(folder);
+        self.note_whole(folder);
         Ok(())
     }
 
@@ -310,6 +316,29 @@ impl<R: Raw> Volume<R> {
                 again.map_err(|now| if self.broken { now } else { e })
             }
             done => done,
+        }
+    }
+}
+
+/// The files by the kinds of their names. A short name is not told to anybody, so its file has to have another one here.
+#[derive(Default)]
+struct Kinds {
+    short: HashSet<u64>,
+    other: HashSet<u64>,
+}
+
+impl Kinds {
+    fn add(&mut self, (names, _): &Node) {
+        for e in names {
+            let short = e.0.get(0x51) == Some(&SHORT);
+            let files = if short { &mut self.short } else { &mut self.other };
+            files.insert(file_of(e));
+        }
+    }
+    fn check(&self) -> Result<()> {
+        match self.short.is_subset(&self.other) {
+            true => Ok(()),
+            false => Err(Error::io("the list of the folder has a short name alone")),
         }
     }
 }
@@ -384,13 +413,37 @@ impl List {
     fn check<R: Raw>(&self, d: &mut Disk<R>) -> Result<()> {
         let strict = self.blocks.tree_block_vcns(d)?;
         let mut mine = Vec::new();
-        let strange = |node: &Node, _| all_from(self.folder, node).is_err().then_some(0);
+        let kinds = RefCell::new(Kinds::default());
+        let strange = |node: &Node, _| {
+            kinds.borrow_mut().add(node);
+            all_from(self.folder, node).is_err().then_some(0)
+        };
         let strange = self.find(d, &mut vec![(None, 0)], &mut mine, &strange)?;
         mine.sort_unstable();
-        if strange || mine != strict {
+        // A new block is written without being read: it must not be a place the disk itself needs.
+        let own = bitmap::locate_bitmap_io(d)?;
+        let at = home(d, self.folder, AttrType::Bitmap)?;
+        let (_, r) = mft_io::read_mft_record_io(d, at)?;
+        let map = runs_of(&r, &part(&r, AttrType::Bitmap)?)?;
+        let mut places = self
+            .blocks
+            .runs
+            .iter()
+            .chain(&map)
+            .filter_map(|r| r.lcn.map(|lcn| (lcn, r.length)));
+        // A map that speaks of blocks past the end of the list is not the map of this list.
+        let (cluster, block) = (self.blocks.params.cluster_size, self.blocks.block_size);
+        let unit = if cluster > block { 512 } else { cluster };
+        let last = self
+            .blocks
+            .allocated_block_vcns()
+            .last()
+            .map_or(0, |vcn| vcn * unit + block);
+        let strange = strange || last > self.blocks.data_length;
+        if strange || mine != strict || places.any(|(lcn, n)| own.covers_the_volumes_own(lcn, n)) {
             return Err(Error::io("the list of the folder is damaged"));
         }
-        Ok(())
+        kinds.into_inner().check()
     }
 
     /// A cut may leave a block in use that nothing leads to, with old copies of names. But a file that knows its name here and is

@@ -15,19 +15,22 @@ pub fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
     let clusters = bitmap::locate_bitmap_io(disk)?;
     let records = mft_bitmap::locate_io(disk)?;
     let cluster = clusters.params.cluster_size;
-    let places = |runs: &[DataRun]| -> Vec<_> {
-        let used = runs.iter().filter_map(|r| r.lcn.map(|l| (l, l + r.length)));
-        used.map(|(a, b)| (a * cluster, b * cluster)).collect()
+    // A damaged length would lead past the end of numbers.
+    let places = |runs: &[DataRun]| -> Result<Vec<_>> {
+        let used = runs.iter().filter_map(|r| r.lcn.map(|l| (l, l.checked_add(r.length))));
+        let bytes = used.map(|(a, b)| Some((a.checked_mul(cluster)?, b?.checked_mul(cluster)?)));
+        let all: Option<Vec<_>> = bytes.collect();
+        all.ok_or_else(|| Error::io("the map of used places lies past the end of the disk"))
     };
-    let mut bitmaps = places(&clusters.runs);
+    let mut bitmaps = places(&clusters.runs)?;
     if let mft_bitmap::MftBitmapLayout::NonResident { runs, .. } = &records.layout {
-        bitmaps.extend(places(runs));
+        bitmaps.extend(places(runs)?);
     }
     Ok(Map {
         record_size: clusters.params.file_record_size as usize,
         index_block: clusters.params.index_block_size as usize,
         bitmaps,
-        clusters: places(&clusters.runs),
+        clusters: places(&clusters.runs)?,
         cluster,
         table: clusters.params.mft_lcn * cluster,
     })
@@ -38,7 +41,11 @@ pub fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
 fn table_is_sure<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
     let (boot, table) = mft_io::read_mft_record_io(disk, 0)?;
     let mut copy = vec![0; table.len()];
-    disk.read_exact_at(boot.mft_mirror_lcn.saturating_mul(boot.cluster_size), &mut copy)?;
+    // Where the engine keeps it up to date.
+    let Ok((at, _)) = read::nonresident_contiguous_disk_range(disk, 1, AttrType::Data, None) else {
+        return Ok(());
+    };
+    disk.read_exact_at(at, &mut copy)?;
     if mft_io::apply_fixup_on_read(&mut copy, boot.bytes_per_sector).is_err() {
         return Ok(()); // it is the copy that is damaged
     }

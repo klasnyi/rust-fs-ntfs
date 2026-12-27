@@ -722,7 +722,8 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
         if let Some((_, _, record, loc)) =
             crate::read::locate_attribute(io, rec, AttrType::Data, None)?
         {
-            refuse_transformed_data(&record, &loc, "write_at")?;
+            refuse_transformed_data(&record, &loc, "write_at")
+                .map_err(|e| Error::refused(e.to_string()))?;
         }
         let mut value = crate::read::read_attribute_value(io, rec, AttrType::Data, None)?;
         if value.len() < end {

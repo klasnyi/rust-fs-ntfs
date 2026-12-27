@@ -2,7 +2,8 @@
 
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
-use fs_ntfs::{bitmap, idx_block, index_io, mft_bitmap, mft_io};
+use fs_ntfs::data_runs;
+use fs_ntfs::{bitmap, idx_block, index_io, mft_bitmap, mft_io, read};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
 use ntfs_layer::volume::{Id, Volume, ROOT};
@@ -166,6 +167,17 @@ fn a_file_with_a_lost_piece_is_not_read_as_zeros_nor_written() {
     v.recall(&[one]).unwrap();
     assert!(content(&mut v, one).is_err());
     assert!(v.write(one, 8192, b"longer").is_err() && v.set_size(one, 10_000).is_err());
+    v.close().unwrap();
+    // The file has more places than content: what is left of them is enough for its length, and still a part is lost.
+    ram.spoil(one & RECORD, |r| {
+        let a = attr_io::find_attribute(r, AttrType::Data, None).unwrap();
+        for at in [0x30, 0x38] {
+            r[a.attr_offset + at..a.attr_offset + at + 8].copy_from_slice(&4096u64.to_le_bytes());
+        }
+    });
+    let mut v = ram.open().unwrap();
+    v.recall(&[one]).unwrap();
+    assert!(content(&mut v, one).is_err());
 }
 
 #[test]
@@ -298,6 +310,15 @@ fn a_list_with_something_missing_is_not_told_as_whole() {
     });
     refused(&ram, long, "a name without the block below it");
 
+    // The list is as if it had no blocks, though its names lead to them.
+    again();
+    ram.spoil(long & RECORD, |r| {
+        let (start, _) = root(r);
+        assert_eq!(r[start + 16 + 12], 1);
+        r[start + 16 + 12] = 0;
+    });
+    refused(&ram, long, "blocks nobody speaks of");
+
     // The way to a part of the list goes past its head, to one block below it.
     again();
     let mut d = ram.disk();
@@ -335,4 +356,123 @@ fn the_names_of_another_folder_are_not_told_as_its_own() {
     let mut seen = 0;
     ram.open().unwrap().look(b, |_| seen += 1).unwrap();
     assert_eq!(seen, 12);
+}
+
+/// A file of so many pieces that they are told in other records.
+#[test]
+fn a_piece_lost_in_another_record_is_noticed_too() {
+    let (ram, [one, two, _]) = disk();
+    let mut v = ram.open().unwrap();
+    v.recall(&[one, two]).unwrap();
+    for i in 2..400u64 {
+        for id in [one, two] {
+            v.write(id, i * 4096, &[3; 4096]).unwrap();
+            v.sync().unwrap();
+        }
+    }
+    v.close().unwrap();
+    let mut d = ram.disk();
+    let list = read::read_attribute_value(&mut d, one & RECORD, AttrType::AttributeList, None).unwrap();
+    let list = read::parse_attribute_list(&list).unwrap();
+    let data = list.iter().filter(|e| e.type_code == AttrType::Data as u32);
+    let last = data.map(|e| e.record_number).last().unwrap();
+    assert_ne!(last, one & RECORD, "it all is in the first record");
+    let mut v = ram.open().unwrap();
+    v.recall(&[one]).unwrap();
+    assert_eq!(content(&mut v, one).unwrap(), [1; 8192]);
+    v.close().unwrap();
+
+    // The list of the records loses a line, or leads to another file.
+    let whole = ram.0.lock().unwrap().clone();
+    let of = |record: u64, d: &mut Disk<Ram>| {
+        let (_, r) = mft_io::read_mft_record_io(d, record).unwrap();
+        let a = attr_io::find_attribute(&r, AttrType::AttributeList, None).unwrap();
+        let start = attr_io::resident_value_start(&a).expect("the list is in the record");
+        let lines = (0..64).scan(start, |at, _| {
+            let was = *at;
+            let length = u16::from_le_bytes([r[was + 4], r[was + 5]]);
+            *at += usize::from(length);
+            (length > 0 && was < start + a.resident_value_length.unwrap() as usize).then_some(was)
+        });
+        let data = lines.filter(|at| r[*at] == 0x80);
+        data.collect::<Vec<_>>()
+    };
+    let (mine, theirs) = (of(one & RECORD, &mut d), of(two & RECORD, &mut d));
+    let (_, r) = mft_io::read_mft_record_io(&mut d, two & RECORD).unwrap();
+    let other = r[theirs[0] + 0x10..theirs[0] + 0x18].to_vec();
+    for (at, with) in [(mine[1] + 4, vec![0, 0]), (mine[0] + 0x10, other)] {
+        *ram.0.lock().unwrap() = whole.clone();
+        ram.spoil(one & RECORD, |r| r[at..at + with.len()].copy_from_slice(&with));
+        let mut v = ram.open().unwrap();
+        assert!(content(&mut v, one).is_err(), "{with:?} is not noticed");
+        assert!(v
+            .recall(&[one])
+            .and_then(|()| v.write(one, 400 * 4096, b"longer"))
+            .is_err());
+    }
+    *ram.0.lock().unwrap() = whole;
+
+    ram.spoil(last, |r| {
+        let at = pieces(r, AttrType::Data);
+        let second = at + 1 + usize::from(r[at] & 15) + usize::from(r[at] >> 4);
+        r[second] = 0;
+    });
+    let mut v = ram.open().unwrap();
+    v.recall(&[one]).unwrap();
+    assert!(content(&mut v, one).is_err());
+    assert!(v.write(one, 400 * 4096, b"longer").is_err());
+}
+
+#[test]
+fn a_name_called_short_with_no_long_one_is_not_passed_over() {
+    let (ram, [.., small]) = disk();
+    let long = with_files(&ram, "long", 40);
+    let mut v = ram.open().unwrap();
+    v.recall(&[small]).unwrap();
+    v.create(small, "x", false).unwrap();
+    v.close().unwrap();
+    ram.spoil(small & RECORD, |r| {
+        let e = index_io::find_index_entry(r, "x", None).unwrap().unwrap();
+        r[e.record_offset + 0x51] = 2;
+    });
+    refused(&ram, small, "in a small folder");
+    let mut d = ram.disk();
+    let all = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
+    let vcn = all.tree_block_vcns(&mut d).unwrap()[0];
+    idx_block::update_indx_block_io(&mut d, &all, vcn, |b| {
+        let first = 0x18 + b[0x18] as usize;
+        b[first + 0x51] = 2;
+        Ok(())
+    })
+    .unwrap();
+    d.commit().unwrap();
+    refused(&ram, long, "in a long one");
+}
+
+#[test]
+fn a_new_block_of_a_list_is_not_put_over_the_file_table() {
+    let (ram, _) = disk();
+    let folder = with_files(&ram, "long", 300);
+    let mut v = ram.open().unwrap();
+    v.recall(&[folder]).unwrap();
+    for i in 12..300 {
+        v.remove(folder, &format!("long: a photograph with a long name {i:04}.jpg"))
+            .unwrap();
+    }
+    v.close().unwrap();
+    let mut d = ram.disk();
+    let boot = mft_io::read_boot_params_io(&mut d).unwrap();
+    let all = idx_block::load_for_directory_io(&mut d, folder & RECORD).unwrap();
+    let last = *all.runs.last().unwrap();
+    assert!(all.runs.len() > 1 && all.allocated_block_vcns().iter().all(|vcn| *vcn < last.starting_vcn));
+    ram.spoil(folder & RECORD, |r| {
+        let a = attr_io::find_attribute(r, AttrType::IndexAllocation, Some("$I30")).unwrap();
+        let at = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+        let mut runs = data_runs::decode_runs(&r[at..a.attr_offset + a.attr_length]).unwrap();
+        runs.last_mut().unwrap().lcn = Some(boot.mft_lcn);
+        let told = data_runs::encode_runs(&runs).unwrap();
+        assert!(told.len() <= a.attr_offset + a.attr_length - at);
+        r[at..at + told.len()].copy_from_slice(&told);
+    });
+    refused(&ram, folder, "a part of it is at the file table");
 }

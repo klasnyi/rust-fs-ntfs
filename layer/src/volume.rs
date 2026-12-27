@@ -17,7 +17,9 @@ pub type Id = u64;
 
 pub const ROOT: Id = read::ROOT_RECORD_NUMBER;
 /// The kind of a name that Windows made up as the short one of another.
-const SHORT: u8 = 2;
+pub(crate) const SHORT: u8 = 2;
+/// So many items are remembered at most.
+const KEPT: usize = 10_000;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -32,22 +34,52 @@ pub struct Info {
 /// blocks in their stead.
 fn is_told<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<()> {
     let (boot, r) = mft_io::read_mft_record_io(d, record)?;
-    let Some(a) = attr_io::find_attribute(&r, AttrType::Data, None).filter(|a| !a.is_resident) else {
-        return Ok(());
-    };
-    let number = |at: usize| {
-        let bytes = r.get(a.attr_offset + at..a.attr_offset + at + 8);
-        bytes.map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
-    };
-    let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
-    let runs = data_runs::decode_runs(&r[from..a.attr_offset + a.attr_length])?;
-    let blocks: u64 = runs.iter().map(|r| r.length).sum();
-    // The last block is at 0x18, the length at 0x30. With a list of attributes this may be only the first part of the content.
     let listed = attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some();
-    if number(0x18).wrapping_add(1) != blocks || !listed && number(0x30).div_ceil(boot.cluster_size) > blocks {
-        return Err(Error::io("the disk does not tell where all of the file lies"));
+    let mut parts = vec![record];
+    if listed {
+        let all = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
+        let all = read::parse_attribute_list(&all)?.into_iter();
+        parts = all
+            .filter(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
+            .map(|e| e.record_number)
+            .collect();
+        parts.dedup();
     }
-    Ok(())
+    let unsure = || Err(Error::io("the disk does not tell where all of the file lies"));
+    // All parts together have to be as long as the first of them says, and none may be another file's.
+    let (mut length, mut all) = (None, 0u64);
+    for part in parts {
+        let (_, r) = mft_io::read_mft_record_io(d, part)?;
+        let owner = u64::from_le_bytes(r[0x20..0x28].try_into().expect("8 bytes")) & 0xffff_ffff_ffff;
+        if part != record && owner != record {
+            return unsure();
+        }
+        let Some(a) = attr_io::find_attribute(&r, AttrType::Data, None).filter(|a| !a.is_resident) else {
+            continue;
+        };
+        let number = |at: usize| {
+            let bytes = r.get(a.attr_offset + at..a.attr_offset + at + 8);
+            bytes.map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        };
+        let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
+        let runs = data_runs::decode_runs(&r[from..a.attr_offset + a.attr_length])?;
+        let blocks: u64 = runs.iter().map(|r| r.length).sum();
+        // The first block of this part is at 0x10, the last one at 0x18, the length of the content at 0x30.
+        if number(0x18).wrapping_add(1).wrapping_sub(number(0x10)) != blocks {
+            return unsure();
+        }
+        if number(0x10) == 0 {
+            length = Some(number(0x30));
+        }
+        all += blocks;
+    }
+    let first = attr_io::find_attribute(&r, AttrType::Data, None);
+    match length {
+        Some(length) if length.div_ceil(boot.cluster_size) > all => unsure(),
+        // The list does not speak of the content, and it is there.
+        None if all > 0 || first.is_some_and(|a| !a.is_resident) => unsure(),
+        _ => Ok(()),
+    }
 }
 
 fn remove<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
@@ -66,7 +98,7 @@ pub struct Volume<R: Raw> {
     pub(crate) free: Option<i64>,
     /// The folder and the name of every item in use; the engine finds items by path.
     pub(crate) items: HashMap<Id, (Id, String)>,
-    /// Folders whose list has been read to the end and is whole.
+    /// Folders whose list has been read to the end and is whole, files whose places are all told.
     pub(crate) whole: HashSet<Id>,
 }
 
@@ -248,7 +280,6 @@ impl<R: Raw> Volume<R> {
     /// For a caller that keeps only numbers: the disk itself tells where these items are. Those of
     /// earlier calls do not pile up in memory.
     pub fn recall(&mut self, ids: &[Id]) -> Result<()> {
-        const KEPT: usize = 10_000;
         if self.items.len() > KEPT {
             self.forget_all();
         }
@@ -275,7 +306,7 @@ impl<R: Raw> Volume<R> {
 
     pub fn read(&mut self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let record = self.record(id)?;
-        is_told(&mut self.disk, record)?;
+        self.see_told(id, record)?;
         let data = read::read_attribute_range(&mut self.disk, record, AttrType::Data, None, offset, buf.len())?;
         buf[..data.len()].copy_from_slice(&data);
         Ok(data.len())
@@ -285,7 +316,7 @@ impl<R: Raw> Volume<R> {
     pub fn write(&mut self, id: Id, offset: u64, data: &[u8]) -> Result<()> {
         let path = self.path_of(id)?;
         let record = self.record(id)?;
-        is_told(&mut self.disk, record)?;
+        self.see_told(id, record)?;
         match self.change(|d| write::write_at_io(d, &path, offset, data))? {
             n if n == data.len() as u64 => Ok(()),
             n => Err(Error::io(format!("{n} of {} bytes written", data.len()))),
@@ -294,9 +325,25 @@ impl<R: Raw> Volume<R> {
 
     pub fn set_size(&mut self, id: Id, size: u64) -> Result<()> {
         let record = self.record(id)?;
-        is_told(&mut self.disk, record)?;
+        self.see_told(id, record)?;
         self.change(|d| write::truncate_by_record_number_io(d, record, size))
             .map(|_| ())
+    }
+
+    /// Once for every file, as for the lists of folders: what is done to it later keeps it whole.
+    fn see_told(&mut self, id: Id, record: u64) -> Result<()> {
+        if !self.whole.contains(&id) {
+            is_told(&mut self.disk, record)?;
+            self.note_whole(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_whole(&mut self, id: Id) {
+        if self.whole.len() > KEPT {
+            self.whole.clear();
+        }
+        self.whole.insert(id);
     }
 
     pub fn set_times(&mut self, id: Id, times: write::FileTimes) -> Result<()> {

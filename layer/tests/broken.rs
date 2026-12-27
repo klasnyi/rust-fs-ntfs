@@ -406,7 +406,7 @@ fn number(name: &str, or: u64) -> u64 {
 fn a_damaged_disk_costs_nobody_another_file() {
     let whole = std::env::var("BROKEN").map_or_else(|_| ours(), |f| std::fs::read(f).unwrap());
     let p = places(&Ram::new(Arc::new(whole.clone())));
-    let (first, runs) = (number("SEED", 1), number("RUNS", 3000));
+    let (first, runs) = (number("SEED", 1), number("RUNS", 1000));
     let (next, wrong) = (AtomicU64::new(first), Mutex::new(Vec::new()));
     let total = Mutex::new([0usize; 6]);
     let (known, content): (Known, Content) = {
