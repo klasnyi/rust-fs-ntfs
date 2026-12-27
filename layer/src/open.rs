@@ -6,7 +6,7 @@ use crate::volume::{Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
-use fs_ntfs::error::Error;
+use fs_ntfs::error::{Error, Kind};
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
 use std::collections::{HashMap, HashSet};
 
@@ -99,7 +99,38 @@ fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
         .and_then(|log| Journal::new(log, disk.sector())))
 }
 
+/// Why a disk is only read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnlyRead {
+    /// By Windows or by us.
+    NotClosed = 1,
+    /// Windows will come back to what it remembers of the disk.
+    Asleep = 2,
+    Damaged = 3,
+    /// One sector holds blocks of several files.
+    SmallBlocks = 4,
+}
+
+/// The disk has been refused already; this only tells the reasons apart.
+fn reason<R: Raw>(disk: &mut Disk<R>) -> Result<OnlyRead> {
+    let small = (mft_io::read_boot_params_io(disk)?.cluster_size as usize) < disk.sector();
+    Ok(match fsck::hibernation_io(disk) {
+        _ if small => OnlyRead::SmallBlocks,
+        Ok(Some(_)) => OnlyRead::Asleep,
+        Ok(None) if table_is_sure(disk).is_ok() && own_is_in_use(disk).is_ok() => OnlyRead::NotClosed,
+        _ => OnlyRead::Damaged,
+    })
+}
+
 impl<R: Raw> Volume<R> {
+    /// For writing, or, where that is refused, for reading, and why.
+    pub fn open_as_it_may(disk: impl Fn() -> Result<Disk<R>>) -> Result<(Self, Option<OnlyRead>)> {
+        match Self::open(disk()?, true) {
+            Err(e) if e.kind() == Kind::Refused => Ok((Self::open(disk()?, false)?, Some(reason(&mut disk()?)?))),
+            volume => Ok((volume?, None)),
+        }
+    }
+
     /// Refused for writing, with nothing written: a volume not closed properly, by us or by
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {

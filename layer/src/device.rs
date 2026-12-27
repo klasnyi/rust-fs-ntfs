@@ -131,10 +131,10 @@ fn item(id: u64) -> Id {
 }
 
 /// Opens the NTFS partition. `fd` has to stay open until `disks_close_ntfs`. Without `writable`
-/// nothing is ever written to it.
+/// nothing is ever written to it; `only_read` gets 0 or an `OnlyRead`.
 ///
 /// # Safety
-/// `volume` has room for a pointer, `message` for `room` bytes.
+/// `volume` has room for a pointer, `only_read` for a number, `message` for `room` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn disks_open_ntfs(
     fd: c_int,
@@ -142,15 +142,26 @@ pub unsafe extern "C" fn disks_open_ntfs(
     sector: u32,
     writable: bool,
     volume: *mut *mut c_void,
+    only_read: *mut c_int,
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    work(fd, 0, size, c"".as_ptr(), message, room, |device, _| {
-        let open = Open {
-            volume: Volume::open(Disk::new(device, size, sector)?, writable)?,
-            stopped: false,
+    work(fd, 0, size, c"".as_ptr(), message, room, |_, _| {
+        let device = || Device {
+            file: ManuallyDrop::new(File::from_raw_fd(fd)),
+            at: 0,
         };
-        *volume = Box::into_raw(Box::new(open)).cast();
+        let disk = || Ok(Disk::new(device(), size, sector)?);
+        let (opened, why) = match writable {
+            true => Volume::open_as_it_may(disk)?,
+            false => (Volume::open(disk()?, false)?, None),
+        };
+        *only_read = why.map_or(0, |w| w as c_int);
+        *volume = Box::into_raw(Box::new(Open {
+            volume: opened,
+            stopped: false,
+        }))
+        .cast();
         Ok(())
     })
 }
@@ -341,6 +352,55 @@ pub unsafe extern "C" fn disks_free_ntfs(
 #[no_mangle]
 pub unsafe extern "C" fn disks_sync_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
     on(volume, message, room, |v| v.sync())
+}
+
+/// # Safety
+/// As for all.
+#[no_mangle]
+pub unsafe extern "C" fn disks_rest_ntfs(volume: *mut c_void, message: *mut c_char, room: usize) -> c_int {
+    on(volume, message, room, |v| v.close())
+}
+
+/// # Safety
+/// `name` is a C string, `to` has room for `count` bytes, `got` for a number.
+#[no_mangle]
+pub unsafe extern "C" fn disks_attribute_ntfs(
+    volume: *mut c_void,
+    id: u64,
+    name: *const c_char,
+    to: *mut c_void,
+    count: usize,
+    got: *mut usize,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, message, room, |v| {
+        let to = std::slice::from_raw_parts_mut(to.cast(), count);
+        *got = v.read_attribute(item(id), text(name)?, to)?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `name` is a C string, `from` has `count` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn disks_set_attribute_ntfs(
+    volume: *mut c_void,
+    id: u64,
+    name: *const c_char,
+    from: *const c_void,
+    count: usize,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, message, room, |v| {
+        v.recall(&[item(id)])?;
+        v.set_attribute(
+            item(id),
+            text(name)?,
+            Some(std::slice::from_raw_parts(from.cast(), count)),
+        )
+    })
 }
 
 /// # Safety

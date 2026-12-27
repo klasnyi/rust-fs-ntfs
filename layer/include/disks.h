@@ -11,10 +11,14 @@ int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const
 /// Another name for the NTFS volume on the open partition, its files stay.
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
 
-/// Opens an NTFS partition past macOS; without `writable` nothing is written. EPERM: the disk may only be read. Windows or
-/// this app has not closed it, or Windows sleeps and will come back to it, or what would tell of that cannot be read. `fd` has to stay open until `disks_close_ntfs`.
-/// All that follow are called one at a time, and not from inside of `each`.
-int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, char *message, size_t room);
+/// Opens an NTFS partition past macOS; without `writable` nothing is written. A disk that must not be written to is opened for reading
+/// all the same, and `only_read` says why: 1 Windows or this app has not closed it, 2 Windows sleeps and will come back to it,
+/// 3 it is damaged, or what would tell of that cannot be read, 4 its blocks are smaller than its sectors; otherwise it is 0.
+/// `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
+int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, int *only_read, char *message, size_t room);
+
+/// Everything is on the disk, and the disk is marked as closed until something is changed again: it may be taken out now.
+int disks_rest_ntfs(void *volume, char *message, size_t room);
 
 /// Everything is on the disk, and the disk is marked as closed. After any failure of the disk it is not, and that is EIO.
 /// Whatever the answer is, `volume` is not there any more.
@@ -48,6 +52,10 @@ int disks_read_ntfs(void *volume, uint64_t file, uint64_t at, void *to, size_t c
 /// The file grows if it has to. Small changes wait in memory for `disks_sync_ntfs`, at most 8 MB of them.
 int disks_write_ntfs(void *volume, uint64_t file, uint64_t at, const void *from, size_t count, char *message, size_t room);
 int disks_date_ntfs(void *volume, uint64_t id, int64_t created, int64_t modified, char *message, size_t room);
+
+/// An extended attribute, as macOS calls it, no more of it than `count` bytes. ENOENT: there is none.
+int disks_attribute_ntfs(void *volume, uint64_t id, const char *name, void *to, size_t count, size_t *got, char *message, size_t room);
+int disks_set_attribute_ntfs(void *volume, uint64_t id, const char *name, const void *from, size_t count, char *message, size_t room);
 
 /// A file or an empty folder.
 int disks_remove_ntfs(void *volume, uint64_t folder, const char *name, char *message, size_t room);

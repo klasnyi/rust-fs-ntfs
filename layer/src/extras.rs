@@ -25,6 +25,15 @@ impl<R: Raw> Volume<R> {
         value.ok_or_else(|| Error::not_found(format!("the attribute '{name}'")))
     }
 
+    /// No more of it than there is room for: the length on a damaged disk may be anything.
+    pub fn read_attribute(&mut self, id: Id, name: &str, to: &mut [u8]) -> Result<usize> {
+        let (record, name) = (self.record(id)?, to_disk(name));
+        let (kind, name) = (AttrType::Data, Some(&name[..]));
+        let data = read::read_attribute_range(&mut self.disk, record, kind, name, 0, to.len())?;
+        to[..data.len()].copy_from_slice(&data);
+        Ok(data.len())
+    }
+
     /// `None` takes the attribute away.
     pub fn set_attribute(&mut self, id: Id, name: &str, value: Option<&[u8]>) -> Result<()> {
         let (path, stream) = (self.path_of(id)?, to_disk(name));

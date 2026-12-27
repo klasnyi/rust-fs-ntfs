@@ -99,6 +99,9 @@ fn attributes_come_change_and_go() {
         for (i, n) in [0, 1, 300, 5000, 3_000_000].into_iter().enumerate() {
             v.set_attribute(id, TAGS, Some(&value(i, n))).unwrap();
             assert!(v.attribute(id, TAGS).unwrap() == value(i, n), "{n}");
+            let mut part = vec![9; 5000];
+            assert_eq!(v.read_attribute(id, TAGS, &mut part).unwrap(), n.min(5000));
+            assert!(part[..n.min(5000)] == value(i, n.min(5000)), "{n}");
         }
         v.set_attribute(id, TAGS, Some(b"short")).unwrap();
         for i in 0..60 {
@@ -120,6 +123,10 @@ fn attributes_come_change_and_go() {
             v.set_attribute(id, &name, None).unwrap();
         }
         assert_eq!(v.attributes(id).unwrap(), [TAGS]);
+        assert_eq!(
+            v.read_attribute(id, "user.1", &mut [0; 9]).unwrap_err().kind(),
+            Kind::NotFound
+        );
         assert!(v.attribute(id, "user.1").is_err() && v.set_attribute(id, "user.1", None).is_err());
     }
     let mut b = [0; 7];

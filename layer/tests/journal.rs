@@ -75,6 +75,27 @@ fn work(r: &Ram) -> Result<(), String> {
     v.close().map_err(say)
 }
 
+/// The same in parts, and after each of them the disk is left as closed, as the window does it. Which files were there by then is
+/// noted.
+fn work_with_rests(r: &Ram, safe: &mut usize) -> Result<(), String> {
+    let say = |e: fs_ntfs::error::Error| e.to_string();
+    let mut v = open(r, true)?;
+    let folder = v.find(ROOT, "папка").map_err(say)?;
+    for i in 0..30 {
+        let id = v.create(folder, &format!("новый файл {i:03}"), false).map_err(say)?;
+        v.write(id, 0, &[i as u8; 3000]).map_err(say)?;
+        if i % 10 == 9 {
+            v.close().map_err(say)?;
+            *safe = i + 1;
+        }
+    }
+    Ok(())
+}
+
+fn is_dirty(r: &Ram) -> bool {
+    fsck::is_dirty_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap()
+}
+
 fn log(r: &Ram) -> usize {
     let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
     let (params, record) = fs_ntfs::mft_io::read_mft_record_io(&mut d, 2).unwrap();
@@ -173,4 +194,57 @@ fn the_first_pages_of_the_log_are_never_touched_and_nothing_is_left_after_closin
     let mut first = [0; 4];
     d.read_exact_at(at as u64, &mut first).unwrap();
     assert_eq!(&first, b"RSTR");
+}
+
+#[test]
+fn between_two_changes_the_disk_is_closed_and_the_next_one_marks_it_again() {
+    let r = disk(start(), usize::MAX);
+    let mut v = open(&r, true).unwrap();
+    for i in 0..3 {
+        let id = v.create(ROOT, &format!("{i}"), false).unwrap();
+        v.write(id, 0, &[i; 3000]).unwrap();
+        v.sync().unwrap();
+        assert!(is_dirty(&r), "{i}");
+        v.close().unwrap();
+        assert!(!is_dirty(&r), "{i}");
+        // Any other driver may take the disk now.
+        let report = fsck::check_io(&mut Disk::new(disk(data(&r), usize::MAX), SIZE, 512).unwrap()).unwrap();
+        assert!(report.findings.is_empty(), "{i}: {:?}", report.findings);
+        let closed = data(&r);
+        v.close().unwrap();
+        assert!(data(&r) == closed, "{i}: nothing was changed, and it was written");
+    }
+}
+
+#[test]
+fn a_cut_after_the_disk_was_closed_costs_none_of_the_files_there() {
+    let before = start();
+    let whole = disk(before.clone(), usize::MAX);
+    work_with_rests(&whole, &mut 0).unwrap();
+    let writes = usize::MAX - whole.0.lock().unwrap().1;
+    let mut later = 0;
+    for n in (0..writes).step_by(3) {
+        let (r, mut safe) = (disk(before.clone(), n), 0);
+        assert!(work_with_rests(&r, &mut safe).is_err(), "cut at {n} of {writes}");
+        r.0.lock().unwrap().1 = usize::MAX;
+        let mut v = open(&r, true).unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+        let folder = v.find(ROOT, "папка").unwrap();
+        for i in 0..safe {
+            let id = v.find(folder, &format!("новый файл {i:03}")).unwrap();
+            let mut b = [0; 3001];
+            assert!(
+                v.read(id, 0, &mut b).unwrap() == 3000 && b[..3000] == [i as u8; 3000],
+                "cut at {n}: file {i}"
+            );
+        }
+        later += (safe > 0) as usize;
+        v.close().unwrap();
+        let report = fsck::check_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
+        assert!(
+            !report.dirty && report.findings.is_empty(),
+            "cut at {n}: {:?}",
+            report.findings
+        );
+    }
+    assert!(later > 10, "{later}");
 }

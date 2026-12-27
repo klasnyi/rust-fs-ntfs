@@ -42,7 +42,7 @@ fn part(r: &[u8], kind: AttrType) -> Result<AttrLocation> {
 }
 
 /// The record that has this part of the list: that of the folder or, with too much in it, another one.
-fn home<R: Raw>(d: &mut Disk<R>, folder: u64, kind: AttrType) -> Result<u64> {
+pub(crate) fn home<R: Raw>(d: &mut Disk<R>, folder: u64, kind: AttrType) -> Result<u64> {
     let (_, r) = mft_io::read_mft_record_io(d, folder)?;
     let away = attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some();
     if !away || attr_io::find_attribute(&r, kind, Some("$I30")).is_some() {

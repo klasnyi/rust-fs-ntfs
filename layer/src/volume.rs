@@ -5,6 +5,7 @@ use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
 use crate::index::settle;
 use crate::names::{from_disk, to_disk};
 use crate::open::map;
+pub use crate::open::OnlyRead;
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::data_runs;
 use fs_ntfs::error::{Error, Kind};

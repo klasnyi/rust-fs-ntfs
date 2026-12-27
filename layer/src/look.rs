@@ -3,11 +3,12 @@
 
 use crate::disk::{Disk, Raw};
 use crate::folder::is_old;
+use crate::index::home;
 use crate::names::from_disk;
-use crate::volume::{Id, Result, Volume, ROOT};
+use crate::volume::{Id, Result, Volume, ROOT, SHORT};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::error::Error;
-use fs_ntfs::{mft_io, read};
+use fs_ntfs::{idx_block, index_io, mft_io, read};
 use std::collections::HashSet;
 
 /// Windows keeps something in place of the content: a link, a file packed as programs are, one
@@ -59,12 +60,48 @@ fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
     Ok(names.len())
 }
 
+/// The names in every block of a damaged list that can still be read. The way through the list may be lost, so blocks nothing leads to
+/// any more are among them: a name of a file that is gone is not told.
+fn left_of<R: Raw>(d: &mut Disk<R>, folder: u64) -> Vec<read::DirEntry> {
+    let mut all = Vec::new();
+    let root = home(d, folder, AttrType::IndexRoot).and_then(|at| mft_io::read_mft_record_io(d, at));
+    if let Ok((_, r)) = root {
+        let _ = index_io::collect_index_root_entries(&r, &mut all);
+    }
+    if let Ok(blocks) = idx_block::load_for_directory_io(d, folder) {
+        for vcn in blocks.allocated_block_vcns() {
+            if let Ok(block) = idx_block::read_indx_block_io(d, &blocks, vcn) {
+                let _ = index_io::collect_indx_block_entries(&block, &mut all);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    all.retain(|e| {
+        let alive = |r: &[u8]| {
+            mft_io::record_flags(r) & mft_io::MFT_FLAG_IN_USE != 0 && mft_io::record_sequence(r) == e.sequence
+        };
+        e.namespace != SHORT
+            && seen.insert((e.name.clone(), e.file_record_number))
+            && mft_io::read_mft_record_io(d, e.file_record_number).is_ok_and(|(_, r)| alive(&r))
+    });
+    let entry = |e: index_io::DirEntryRaw| read::DirEntry {
+        name: e.name,
+        record_number: e.file_record_number,
+        is_dir: e.file_attributes & 0x1000_0000 != 0,
+    };
+    all.into_iter().map(entry).collect()
+}
+
 impl<R: Raw> Volume<R> {
     /// Tells of everything it can read; an error after that means that there may be more in the folder.
     pub fn look(&mut self, folder: Id, mut each: impl FnMut(Item)) -> Result<()> {
         let record = self.record(folder)?;
         let mut whole = self.see_whole(folder);
-        for e in read::read_dir_entries(&mut self.disk, record)? {
+        let all = read::read_dir_entries(&mut self.disk, record).unwrap_or_else(|e| {
+            whole = std::mem::replace(&mut whole, Ok(())).and(Err(e));
+            left_of(&mut self.disk, record)
+        });
+        for e in all {
             let item = if read::listed_to_hosts(&e) {
                 self.item(record, &e)
             } else if record == ROOT && e.name.starts_with(['$', '.']) {

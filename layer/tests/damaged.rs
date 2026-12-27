@@ -3,10 +3,10 @@
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs;
-use fs_ntfs::{bitmap, idx_block, index_io, mft_bitmap, mft_io, read};
+use fs_ntfs::{bitmap, fsck, idx_block, index_io, mft_bitmap, mft_io, read};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
-use ntfs_layer::volume::{Id, Volume, ROOT};
+use ntfs_layer::volume::{Id, OnlyRead, Volume, ROOT};
 use std::sync::{Arc, Mutex};
 
 const SIZE: u64 = 48 << 20;
@@ -226,6 +226,44 @@ fn the_file_table_and_its_copy_tell_the_same() {
     assert!(Volume::open(ram.disk(), false).is_ok(), "it can still be read");
 }
 
+/// Opened as the window does it: the files can be read whatever the reason is.
+fn why(ram: &Ram) -> Option<OnlyRead> {
+    let (mut v, why) = Volume::open_as_it_may(|| Ok(ram.disk())).unwrap();
+    assert!(!v.list(ROOT).unwrap().is_empty());
+    assert_eq!(v.create(ROOT, "проба", false).is_err(), why.is_some(), "{why:?}");
+    why
+}
+
+#[test]
+fn it_is_told_why_a_disk_is_only_read() {
+    let (ram, _) = disk();
+    let change = |ram: &Ram, how: fn(&mut Disk<Ram>)| {
+        let mut d = ram.disk();
+        how(&mut d);
+        d.commit().unwrap();
+    };
+    change(&ram, |d| fsck::set_dirty_io(d).map(|_| ()).unwrap());
+    let before = ram.0.lock().unwrap().clone();
+    assert_eq!(why(&ram), Some(OnlyRead::NotClosed));
+    assert!(*ram.0.lock().unwrap() == before, "it was written to");
+    change(&ram, |d| fsck::clear_dirty_io(d).map(|_| ()).unwrap());
+    let boot = mft_io::read_boot_params_io(&mut ram.disk()).unwrap();
+    let small = Ram(ram.0.clone());
+    let (mut v, reason) =
+        Volume::open_as_it_may(|| Ok(Disk::new(small.clone(), SIZE, 2 * boot.cluster_size as u32).unwrap())).unwrap();
+    assert_eq!(reason, Some(OnlyRead::SmallBlocks));
+    assert!(!v.list(ROOT).unwrap().is_empty());
+    let at = (boot.mft_lcn * boot.cluster_size) as usize;
+    let place = pieces(
+        &mft_io::read_mft_record_io(&mut ram.disk(), 0).unwrap().1,
+        AttrType::Bitmap,
+    );
+    ram.0.lock().unwrap()[at + place + 2] ^= 1;
+    assert_eq!(why(&ram), Some(OnlyRead::Damaged));
+    ram.0.lock().unwrap()[at + place + 2] ^= 1;
+    assert_eq!(why(&ram), None);
+}
+
 /// Not damaged, but only read as well: Windows comes back to what it remembers of the disk. It writes «WAKE» when it has.
 #[test]
 fn a_disk_of_a_sleeping_windows_is_only_read() {
@@ -243,7 +281,7 @@ fn a_disk_of_a_sleeping_windows_is_only_read() {
         v.write(id, 0, &[&head[..], &[0; 9000]].concat()).unwrap();
         v.close().unwrap();
         assert_eq!(ram.open().is_err(), sleeps, "{head:?}");
-        assert!(Volume::open(ram.disk(), false).is_ok());
+        assert_eq!(why(&ram), sleeps.then_some(OnlyRead::Asleep), "{head:?}");
     }
 }
 
@@ -475,4 +513,50 @@ fn a_new_block_of_a_list_is_not_put_over_the_file_table() {
         r[at..at + told.len()].copy_from_slice(&told);
     });
     refused(&ram, folder, "a part of it is at the file table");
+}
+
+/// One block of the list cannot be read any more: the names in the others are told, every one with its file.
+#[test]
+fn what_is_left_of_a_damaged_list_is_told() {
+    let (ram, _) = disk();
+    let long = with_files(&ram, "long", 400);
+    let mut v = ram.open().unwrap();
+    v.recall(&[long]).unwrap();
+    // A name that is gone must not come back from an older block.
+    for i in 0..60 {
+        v.remove(long, &format!("long: a photograph with a long name {i:04}.jpg"))
+            .unwrap();
+    }
+    v.close().unwrap();
+    let names = |v: &mut Volume<Ram>| {
+        let mut all = Vec::new();
+        let done = v.look(long, |i| all.push((i.name, i.id)));
+        all.sort();
+        (all, done)
+    };
+    let (whole, done) = names(&mut ram.open().unwrap());
+    assert!(whole.len() == 340 && done.is_ok());
+    let mut d = ram.disk();
+    let blocks = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
+    let clean = ram.0.lock().unwrap().clone();
+    let mut told = Vec::new();
+    for vcn in blocks.allocated_block_vcns() {
+        let at = idx_block::vcn_to_disk_offset(&blocks, vcn, SIZE).unwrap() as usize;
+        ram.0.lock().unwrap()[at] = 0;
+        let mut v = ram.open().unwrap();
+        let (part, done) = names(&mut v);
+        assert!(done.is_err() && part.len() < 340, "block {vcn}: {}", part.len());
+        assert!(
+            part.iter().all(|p| whole.contains(p)),
+            "block {vcn}: a name that is not there"
+        );
+        for (_, id) in &part {
+            v.recall(&[*id]).unwrap();
+            assert_eq!(v.stat(*id).unwrap().size, 0);
+        }
+        told.push(part.len());
+        drop(v);
+        *ram.0.lock().unwrap() = clean.clone();
+    }
+    assert!(told.len() > 5 && told.iter().all(|n| *n > 200), "{told:?}");
 }
