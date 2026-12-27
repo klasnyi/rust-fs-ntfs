@@ -77,12 +77,11 @@ fn left_of<R: Raw>(d: &mut Disk<R>, folder: u64) -> Vec<read::DirEntry> {
     }
     let mut seen = HashSet::new();
     all.retain(|e| {
-        let alive = |r: &[u8]| {
-            mft_io::record_flags(r) & mft_io::MFT_FLAG_IN_USE != 0 && mft_io::record_sequence(r) == e.sequence
-        };
+        // A record gets another number when its file is gone.
+        let same = |r: &[u8]| mft_io::record_sequence(r) == e.sequence;
         e.namespace != SHORT
             && seen.insert((e.name.clone(), e.file_record_number))
-            && mft_io::read_mft_record_io(d, e.file_record_number).is_ok_and(|(_, r)| alive(&r))
+            && mft_io::read_mft_record_io(d, e.file_record_number).is_ok_and(|(_, r)| same(&r))
     });
     let entry = |e: index_io::DirEntryRaw| read::DirEntry {
         name: e.name,

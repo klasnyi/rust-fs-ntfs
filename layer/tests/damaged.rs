@@ -538,6 +538,9 @@ fn what_is_left_of_a_damaged_list_is_told() {
     assert!(whole.len() == 340 && done.is_ok());
     let mut d = ram.disk();
     let blocks = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
+    // The record of one of them has another file by now: a cut may leave its name in a block nothing leads to.
+    let old = whole[100].clone();
+    ram.spoil(old.1 & RECORD, |r| r[0x10] += 5);
     let clean = ram.0.lock().unwrap().clone();
     let mut told = Vec::new();
     for vcn in blocks.allocated_block_vcns() {
