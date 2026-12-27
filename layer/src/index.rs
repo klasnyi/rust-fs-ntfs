@@ -13,6 +13,7 @@ use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::{Error, Kind};
 use fs_ntfs::idx_block::{self, IndexAllocation};
 use fs_ntfs::{attr_resize, bitmap, index_io, mft_io, read};
+use std::collections::HashSet;
 
 mod arrange;
 use arrange::{arrange, entries, file_of, name_of, number, size_of, write_node, Entry, Node, HEAD};
@@ -258,6 +259,37 @@ impl List {
 }
 
 impl<R: Raw> Volume<R> {
+    /// Before names change in a folder for the first time. Where two ways lead to one block of its list, the engine gives that
+    /// block back while the other way still leads there, and the folder does not open any more.
+    pub(crate) fn see_whole(&mut self, folder: Id) -> Result<()> {
+        if self.whole.contains(&folder) {
+            return Ok(());
+        }
+        let d = &mut self.disk;
+        match List::open(d, folder & RECORD)? {
+            Some(list) => {
+                list.check(d)?;
+                list.nothing_hidden(d)?;
+            }
+            None => {
+                let (boot, r) = mft_io::read_mft_record_io(d, folder & RECORD)?;
+                if let Ok((_, start)) = place(&r) {
+                    // What is listed, names in their order, and how long the blocks will be when it grows.
+                    let head = [0x30, 1, boot.index_block_size]
+                        .map(|n| n as u32)
+                        .map(u32::to_le_bytes)
+                        .concat();
+                    if r[start..start + 12] != head {
+                        return Err(Error::io("the list of the folder is damaged"));
+                    }
+                    all_from(folder & RECORD, &entries(&r, start + 16)?)?;
+                }
+            }
+        }
+        self.whole.insert(folder);
+        Ok(())
+    }
+
     /// A change of names in these folders. A list may have no room just where the engine needs it:
     /// then the change is made once more after a part of the list has been made anew.
     pub(crate) fn change_in(
@@ -266,6 +298,7 @@ impl<R: Raw> Volume<R> {
         away: &[Id],
         op: impl Fn(&mut Disk<R>) -> Result<()>,
     ) -> Result<()> {
+        folders.iter().try_for_each(|folder| self.see_whole(*folder))?;
         match self.change(&op) {
             Err(e) if matches!(e.kind(), Kind::NoSpace | Kind::Io) && !self.broken => {
                 let away: Vec<u64> = away.iter().map(|id| id & RECORD).collect();
@@ -278,6 +311,17 @@ impl<R: Raw> Volume<R> {
             }
             done => done,
         }
+    }
+}
+
+/// Every name says which folder it is from: a damaged list may lead to that of another one.
+fn all_from(folder: u64, (names, _): &Node) -> Result<()> {
+    match names
+        .iter()
+        .all(|e| number(&e.0, 16, 6).is_ok_and(|from| from == folder))
+    {
+        true => Ok(()),
+        false => Err(Error::io("the list of the folder has names of another one")),
     }
 }
 
@@ -340,10 +384,35 @@ impl List {
     fn check<R: Raw>(&self, d: &mut Disk<R>) -> Result<()> {
         let strict = self.blocks.tree_block_vcns(d)?;
         let mut mine = Vec::new();
-        self.find(d, &mut vec![(None, 0)], &mut mine, &|_, _| None)?;
+        let strange = |node: &Node, _| all_from(self.folder, node).is_err().then_some(0);
+        let strange = self.find(d, &mut vec![(None, 0)], &mut mine, &strange)?;
         mine.sort_unstable();
-        if mine != strict {
+        if strange || mine != strict {
             return Err(Error::io("the list of the folder is damaged"));
+        }
+        Ok(())
+    }
+
+    /// A cut may leave a block in use that nothing leads to, with old copies of names. But a file that knows its name here and is
+    /// not in the list is hidden by some damage.
+    fn nothing_hidden<R: Raw>(&self, d: &mut Disk<R>) -> Result<()> {
+        let mut left = self.blocks.allocated_block_vcns();
+        let reached = self.blocks.tree_block_vcns(d)?;
+        left.retain(|vcn| !reached.contains(vcn));
+        if left.is_empty() {
+            return Ok(());
+        }
+        let seen = read::read_dir_entries(d, self.folder)?;
+        let seen: HashSet<u64> = seen.iter().map(|e| e.record_number).collect();
+        for vcn in left {
+            let Ok((node, _)) = self.node(d, Some(vcn)) else {
+                continue;
+            };
+            for e in node.0.iter().filter(|e| !seen.contains(&file_of(e))) {
+                if knows(d, file_of(e), number(&e.0, 6, 2)? as u16, self.folder, &name_of(e))? {
+                    return Err(Error::io("the list of the folder is damaged"));
+                }
+            }
         }
         Ok(())
     }

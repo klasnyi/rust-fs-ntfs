@@ -1,16 +1,15 @@
 //! One open NTFS volume. Items are known by a number, as FSKit knows them.
 
-use crate::disk::{Disk, Map, Raw};
+use crate::disk::{Disk, Raw};
 use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
 use crate::index::settle;
-use crate::journal::Journal;
 use crate::names::{from_disk, to_disk};
+use crate::open::map;
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::block_io::BlockIo;
-use fs_ntfs::data_runs::{self, DataRun};
+use fs_ntfs::data_runs;
 use fs_ntfs::error::{Error, Kind};
-use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read, write};
-use std::collections::HashMap;
+use fs_ntfs::{bitmap, fsck, mft_io, read, write};
+use std::collections::{HashMap, HashSet};
 
 /// An item: its record, and in the upper 16 bits how many times the record was used, so that
 /// a number kept after the file is gone never leads to another file.
@@ -29,41 +28,26 @@ pub struct Info {
     pub label: String,
 }
 
-/// Where the "in use" bits are now; the bits of the records move as the volume fills.
-fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
-    let clusters = bitmap::locate_bitmap_io(disk)?;
-    let records = mft_bitmap::locate_io(disk)?;
-    let cluster = clusters.params.cluster_size;
-    let places = |runs: &[DataRun]| -> Vec<_> {
-        let used = runs.iter().filter_map(|r| r.lcn.map(|l| (l, l + r.length)));
-        used.map(|(a, b)| (a * cluster, b * cluster)).collect()
+/// The places of the content are all told. Where some of them are lost the engine reads zeros, and gives a file that grows new
+/// blocks in their stead.
+fn is_told<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<()> {
+    let (boot, r) = mft_io::read_mft_record_io(d, record)?;
+    let Some(a) = attr_io::find_attribute(&r, AttrType::Data, None).filter(|a| !a.is_resident) else {
+        return Ok(());
     };
-    let mut bitmaps = places(&clusters.runs);
-    if let mft_bitmap::MftBitmapLayout::NonResident { runs, .. } = &records.layout {
-        bitmaps.extend(places(runs));
+    let number = |at: usize| {
+        let bytes = r.get(a.attr_offset + at..a.attr_offset + at + 8);
+        bytes.map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    };
+    let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
+    let runs = data_runs::decode_runs(&r[from..a.attr_offset + a.attr_length])?;
+    let blocks: u64 = runs.iter().map(|r| r.length).sum();
+    // The last block is at 0x18, the length at 0x30. With a list of attributes this may be only the first part of the content.
+    let listed = attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some();
+    if number(0x18).wrapping_add(1) != blocks || !listed && number(0x30).div_ceil(boot.cluster_size) > blocks {
+        return Err(Error::io("the disk does not tell where all of the file lies"));
     }
-    Ok(Map {
-        record_size: clusters.params.file_record_size as usize,
-        index_block: clusters.params.index_block_size as usize,
-        bitmaps,
-        clusters: places(&clusters.runs),
-        cluster,
-        table: clusters.params.mft_lcn * cluster,
-    })
-}
-
-/// Our journal inside `$LogFile`, or `None` where the log is not as Windows and we make it.
-fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
-    const LOG: u64 = 2;
-    let (params, record) = mft_io::read_mft_record_io(disk, LOG)?;
-    let Some(data) = attr_io::find_attribute(&record, AttrType::Data, None).filter(|a| !a.is_resident) else {
-        return Ok(None);
-    };
-    let from = data.attr_offset + usize::from(data.non_resident_mapping_pairs_offset.unwrap_or(0));
-    let runs = data_runs::decode_runs(&record[from..data.attr_offset + data.attr_length])?;
-    let place = |r: &DataRun| r.lcn.map(|l| (l * params.cluster_size, r.length * params.cluster_size));
-    let log: Option<Vec<_>> = runs.iter().map(place).collect();
-    Ok(log.and_then(|log| Journal::new(log, disk.sector())))
+    Ok(())
 }
 
 fn remove<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
@@ -73,72 +57,20 @@ fn remove<R: Raw>(d: &mut Disk<R>, path: &str, record: u64) -> Result<()> {
 
 pub struct Volume<R: Raw> {
     pub disk: Disk<R>,
-    writable: bool,
+    pub(crate) writable: bool,
     /// The volume is marked "not closed" while this is true.
-    marked: bool,
+    pub(crate) marked: bool,
     /// The disk failed in the middle of a change: the mark stays for good.
     pub(crate) broken: bool,
     /// Free clusters when the disk was opened, once somebody has asked.
-    free: Option<i64>,
+    pub(crate) free: Option<i64>,
     /// The folder and the name of every item in use; the engine finds items by path.
-    items: HashMap<Id, (Id, String)>,
+    pub(crate) items: HashMap<Id, (Id, String)>,
+    /// Folders whose list has been read to the end and is whole.
+    pub(crate) whole: HashSet<Id>,
 }
 
 impl<R: Raw> Volume<R> {
-    /// Refused for writing, with nothing written: a volume not closed properly, by us or by
-    /// Windows, and one that a sleeping Windows will come back to.
-    pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
-        // Nothing else may be needed before the journal is read: the power may have torn it.
-        let boot = mft_io::read_boot_params_io(&mut disk)?;
-        if writable && (boot.cluster_size as usize) < disk.sector() {
-            // Windows makes no such volumes; one sector would hold blocks of several files.
-            let why = format!("blocks of {} bytes on larger sectors", boot.cluster_size);
-            return Err(Error::refused(why));
-        }
-        // A log that cannot be read is no reason to keep files from being read.
-        let mut journal = journal(&mut disk).unwrap_or(None);
-        let size = disk.size();
-        let last = match journal.as_mut().map(|j| j.last(&mut disk.raw, size)) {
-            Some(Err(_)) => {
-                journal = None;
-                None
-            }
-            last => last.transpose()?.flatten(),
-        };
-        // Without the mark somebody else has closed the disk since then, unless the mark itself was
-        // being changed.
-        let (mark, sector) = (mft_io::mft_record_offset(&boot, 3), disk.sector() as u64);
-        let mark = mark / sector * sector..mark + boot.file_record_size;
-        let open = fsck::is_dirty_io(&mut disk).unwrap_or(true);
-        let last = last.filter(|all| open || all.iter().any(|c| mark.contains(&c.at)));
-        if let Some(changes) = last {
-            // Read only, they stay in memory and the disk is left as it is.
-            disk.take_up(changes);
-            if writable {
-                disk.commit()?;
-                disk.journal = journal.take();
-                disk.map = map(&mut disk)?;
-                fsck::clear_dirty_io(&mut disk)?;
-                disk.commit()?;
-                journal = disk.journal.take();
-                journal.iter_mut().try_for_each(|j| j.erase(&mut disk.raw))?;
-            }
-        }
-        disk.journal = journal;
-        read::read_volume_info(&mut disk)?;
-        if writable {
-            fsck::prepare_rw_mount_io(&mut disk)?;
-        }
-        Ok(Volume {
-            disk,
-            writable,
-            marked: false,
-            broken: false,
-            free: None,
-            items: HashMap::new(),
-        })
-    }
-
     /// Everything changed so far is on the disk when this returns.
     pub fn sync(&mut self) -> Result<()> {
         if !self.writable {
@@ -188,7 +120,8 @@ impl<R: Raw> Volume<R> {
             }
         };
         self.free = Some(free);
-        let free = (free - taken) as u64;
+        // Not below nothing, if the map is damaged.
+        let free = (free - taken).max(0) as u64;
         let block = v.cluster_size;
         Ok(Info {
             total: v.total_clusters * u64::from(block),
@@ -286,6 +219,7 @@ impl<R: Raw> Volume<R> {
     /// The name for something new.
     pub(crate) fn new_name(&mut self, folder: Id, name: &str) -> Result<String> {
         self.path_of(folder)?;
+        self.see_whole(folder)?;
         let ours = to_disk(name);
         if self.name_there(folder, name)? != ours {
             return Err(Error::exists(format!("'{name}'")));
@@ -341,6 +275,7 @@ impl<R: Raw> Volume<R> {
 
     pub fn read(&mut self, id: Id, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let record = self.record(id)?;
+        is_told(&mut self.disk, record)?;
         let data = read::read_attribute_range(&mut self.disk, record, AttrType::Data, None, offset, buf.len())?;
         buf[..data.len()].copy_from_slice(&data);
         Ok(data.len())
@@ -349,6 +284,8 @@ impl<R: Raw> Volume<R> {
     /// Writes past the end make the file longer; a gap reads back as zeros.
     pub fn write(&mut self, id: Id, offset: u64, data: &[u8]) -> Result<()> {
         let path = self.path_of(id)?;
+        let record = self.record(id)?;
+        is_told(&mut self.disk, record)?;
         match self.change(|d| write::write_at_io(d, &path, offset, data))? {
             n if n == data.len() as u64 => Ok(()),
             n => Err(Error::io(format!("{n} of {} bytes written", data.len()))),
@@ -357,6 +294,7 @@ impl<R: Raw> Volume<R> {
 
     pub fn set_size(&mut self, id: Id, size: u64) -> Result<()> {
         let record = self.record(id)?;
+        is_told(&mut self.disk, record)?;
         self.change(|d| write::truncate_by_record_number_io(d, record, size))
             .map(|_| ())
     }
@@ -394,11 +332,14 @@ impl<R: Raw> Volume<R> {
             settle(d, folder)
         })?;
         self.forget(id);
-        self.remember(id)
+        // It is done, whatever is wrong with another folder that has the file.
+        let _ = self.remember(id);
+        Ok(())
     }
 
     pub fn forget_all(&mut self) {
         self.items.clear();
+        self.whole.clear();
     }
 
     /// A file that lost one of its names is known by another one, if it has any.
@@ -483,7 +424,7 @@ impl<R: Raw> Volume<R> {
         self.items.insert(id, (to, new.to_string()));
         if let Some(there) = gone {
             self.forget(there);
-            self.remember(there)?;
+            let _ = self.remember(there);
         }
         Ok(())
     }

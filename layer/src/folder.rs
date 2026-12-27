@@ -38,6 +38,9 @@ impl<R: Raw> Volume<R> {
             if all.iter().any(|e| e.name == name && e.record_number != record) {
                 return Err(twins(&path));
             }
+            if !is_alike(&mut self.disk, record, folder, &name)? {
+                return Err(Error::io("the list of the folder leads from this name to another file"));
+            }
         }
         Ok((path, id))
     }
@@ -97,16 +100,29 @@ fn is_named<R: Raw>(d: &mut Disk<R>, record: u64, folder: u64, name: &str) -> Re
         .any(|n| n.name == name && n.parent_reference & RECORD == folder))
 }
 
+/// Whether the file knows the name in this folder in some letters.
+fn is_alike<R: Raw>(d: &mut Disk<R>, record: u64, folder: u64, name: &str) -> Result<bool> {
+    let all = write::read_file_names_by_record_number_io(d, record)?;
+    let same = |n: &str| n.to_lowercase() == name.to_lowercase() || n.to_uppercase() == name.to_uppercase();
+    Ok(all
+        .iter()
+        .any(|n| n.parent_reference & RECORD == folder && same(&n.name)))
+}
+
 /// Whether there is such a file, used for the `uses`th time, and it has this name in this folder.
 pub fn knows<R: Raw>(d: &mut Disk<R>, record: u64, uses: u16, folder: u64, name: &str) -> Result<bool> {
     let id = record | u64::from(uses) << 48;
     Ok(id_of(d, record).is_ok_and(|now| now == id) && is_named(d, record, folder, name)?)
 }
 
-/// Whether the name is left from a file whose record, used for the `uses`th time, another one has by now.
+/// Whether the name is left from a file whose record, used for the `uses`th time, another one has by now, or leads there by some
+/// damage: that file does not know it.
 pub fn is_old<R: Raw>(d: &mut Disk<R>, record: u64, uses: u16, folder: u64, name: &str) -> Result<bool> {
-    // The folder is searched only for a name the file does not know: a folder may be long.
-    Ok(!is_named(d, record, folder, name)? && entry(d, folder, record, name)?.is_some_and(|e| e.uses != uses))
+    if is_named(d, record, folder, name)? {
+        return Ok(false);
+    }
+    // The folder is searched only for a name the file knows in other letters: a folder may be long.
+    Ok(!is_alike(d, record, folder, name)? || entry(d, folder, record, name)?.is_some_and(|e| e.uses != uses))
 }
 
 /// Where the name of a file lies in its folder.

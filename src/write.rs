@@ -718,6 +718,12 @@ pub fn write_at_io<T: BlockIo + ?Sized>(
             return Ok(written);
         }
         let end = usize::try_from(end).map_err(|_| Error::io("offset + len overflow"))?;
+        // Before the whole of it is read into memory: a compressed file is refused in the end anyway.
+        if let Some((_, _, record, loc)) =
+            crate::read::locate_attribute(io, rec, AttrType::Data, None)?
+        {
+            refuse_transformed_data(&record, &loc, "write_at")?;
+        }
         let mut value = crate::read::read_attribute_value(io, rec, AttrType::Data, None)?;
         if value.len() < end {
             value.resize(end, 0);
@@ -956,6 +962,8 @@ fn write_into_runs_io<T: BlockIo + ?Sized>(
 ) -> Result<u64, Error> {
     let cluster_size = params.cluster_size;
     let end = offset + data.len() as u64;
+    // A damaged run list may lead anywhere; $MFT and the rest are never a file's to write.
+    let volume = bitmap::locate_bitmap_io(io)?;
 
     let vcn_first = offset / cluster_size;
     let vcn_last = (end - 1) / cluster_size;
@@ -974,7 +982,7 @@ fn write_into_runs_io<T: BlockIo + ?Sized>(
     // Zero the gap on disk first. Unmapped VCNs are skipped: nothing
     // reads them as anything but zeros either way.
     if offset > initialized_length {
-        zero_fill_range_io(io, params, runs, initialized_length, offset)?;
+        zero_fill_range_io(io, params, &volume, runs, initialized_length, offset)?;
     }
 
     // Walk the runs for the target range and write each contiguous span.
@@ -1006,6 +1014,7 @@ fn write_into_runs_io<T: BlockIo + ?Sized>(
             chunk as u64,
             io.size(),
         )?;
+        refuse_the_volumes_own(&volume, disk_offset, chunk as u64)?;
         io.write_all_at(disk_offset, &data[cursor_in_data..cursor_in_data + chunk])
             .map_err(|e| format!("write: {e}"))?;
 
@@ -1047,6 +1056,7 @@ fn write_into_runs_io<T: BlockIo + ?Sized>(
 fn zero_fill_range_io<T: BlockIo + ?Sized>(
     io: &mut T,
     params: &crate::mft_io::BootParams,
+    volume: &bitmap::BitmapLocation,
     runs: &[DataRun],
     from: u64,
     to: u64,
@@ -1079,10 +1089,22 @@ fn zero_fill_range_io<T: BlockIo + ?Sized>(
                 len,
                 io.size(),
             )?;
+            refuse_the_volumes_own(volume, disk_offset, len)?;
             io.write_all_at(disk_offset, &zeros[..len as usize])
                 .map_err(|e| format!("zero-fill: {e}"))?;
             start += len;
         }
+    }
+    Ok(())
+}
+
+fn refuse_the_volumes_own(volume: &bitmap::BitmapLocation, at: u64, len: u64) -> Result<(), Error> {
+    let cluster = volume.params.cluster_size;
+    let first = at / cluster;
+    if volume.covers_the_volumes_own(first, (at + len).div_ceil(cluster) - first) {
+        return Err(Error::io(
+            "the file's run list leads to the volume's own structures",
+        ));
     }
     Ok(())
 }

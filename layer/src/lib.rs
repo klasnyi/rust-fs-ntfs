@@ -10,4 +10,5 @@ mod index;
 pub mod journal;
 pub mod look;
 pub mod names;
+mod open;
 pub mod volume;

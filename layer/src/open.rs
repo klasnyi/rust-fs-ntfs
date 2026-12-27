@@ -1,0 +1,152 @@
+//! Opening a volume: what the power has left half done is finished, and a damaged disk is not written to.
+
+use crate::disk::{Disk, Map, Raw};
+use crate::journal::Journal;
+use crate::volume::{Result, Volume};
+use fs_ntfs::attr_io::{self, AttrType};
+use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::data_runs::{self, DataRun};
+use fs_ntfs::error::Error;
+use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
+use std::collections::{HashMap, HashSet};
+
+/// Where the "in use" bits are now; the bits of the records move as the volume fills.
+pub fn map<R: Raw>(disk: &mut Disk<R>) -> Result<Map> {
+    let clusters = bitmap::locate_bitmap_io(disk)?;
+    let records = mft_bitmap::locate_io(disk)?;
+    let cluster = clusters.params.cluster_size;
+    let places = |runs: &[DataRun]| -> Vec<_> {
+        let used = runs.iter().filter_map(|r| r.lcn.map(|l| (l, l + r.length)));
+        used.map(|(a, b)| (a * cluster, b * cluster)).collect()
+    };
+    let mut bitmaps = places(&clusters.runs);
+    if let mft_bitmap::MftBitmapLayout::NonResident { runs, .. } = &records.layout {
+        bitmaps.extend(places(runs));
+    }
+    Ok(Map {
+        record_size: clusters.params.file_record_size as usize,
+        index_block: clusters.params.index_block_size as usize,
+        bitmaps,
+        clusters: places(&clusters.runs),
+        cluster,
+        table: clusters.params.mft_lcn * cluster,
+    })
+}
+
+/// The first record tells where all the others are, and the disk keeps a copy of it. If they differ in that, a new record may be
+/// written over anything.
+fn table_is_sure<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
+    let (boot, table) = mft_io::read_mft_record_io(disk, 0)?;
+    let mut copy = vec![0; table.len()];
+    disk.read_exact_at(boot.mft_mirror_lcn.saturating_mul(boot.cluster_size), &mut copy)?;
+    if mft_io::apply_fixup_on_read(&mut copy, boot.bytes_per_sector).is_err() {
+        return Ok(()); // it is the copy that is damaged
+    }
+    let places = |r: &[u8], kind| {
+        let a = attr_io::find_attribute(r, kind, None)?;
+        let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset?);
+        data_runs::decode_runs(r.get(from..a.attr_offset + a.attr_length)?).ok()
+    };
+    for kind in [AttrType::Data, AttrType::Bitmap] {
+        if places(&table, kind) != places(&copy, kind) {
+            return Err(Error::refused("the file table and its copy tell of different places"));
+        }
+    }
+    Ok(())
+}
+
+/// What the disk itself needs is marked as used, or the next file would lie over it.
+fn own_is_in_use<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
+    let map = bitmap::locate_bitmap_io(disk)?;
+    let mut own = map.other_protected.clone();
+    own.push((map.params.mft_lcn, map.params.mft_lcn + map.mft_clusters));
+    for (from, to) in own.into_iter().filter(|(from, to)| from < to) {
+        let used = bitmap::read_range_io(disk, &map, from, to - from)?;
+        // The bytes begin with the one that has the bit of `from` in it.
+        if (from % 8..from % 8 + to - from).any(|i| used[(i / 8) as usize] >> (i % 8) & 1 == 0) {
+            return Err(Error::refused("what the disk itself needs is marked as free"));
+        }
+    }
+    Ok(())
+}
+
+/// Our journal inside `$LogFile`, or `None` where the log is not as Windows and we make it.
+fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
+    const LOG: u64 = 2;
+    let (params, record) = mft_io::read_mft_record_io(disk, LOG)?;
+    let Some(data) = attr_io::find_attribute(&record, AttrType::Data, None).filter(|a| !a.is_resident) else {
+        return Ok(None);
+    };
+    let from = data.attr_offset + usize::from(data.non_resident_mapping_pairs_offset.unwrap_or(0));
+    let runs = data_runs::decode_runs(&record[from..data.attr_offset + data.attr_length])?;
+    // No further than the log itself: a damaged length would lead over the files behind it.
+    let mut left = data.non_resident_value_length.unwrap_or(0);
+    let place = |r: &DataRun| {
+        let length = r.length.checked_mul(params.cluster_size)?.min(left);
+        left -= length;
+        Some((r.lcn?.checked_mul(params.cluster_size)?, length))
+    };
+    let log: Option<Vec<_>> = runs.iter().map(place).collect();
+    Ok(log
+        .filter(|_| left == 0)
+        .and_then(|log| Journal::new(log, disk.sector())))
+}
+
+impl<R: Raw> Volume<R> {
+    /// Refused for writing, with nothing written: a volume not closed properly, by us or by
+    /// Windows, and one that a sleeping Windows will come back to.
+    pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
+        // Nothing else may be needed before the journal is read: the power may have torn it.
+        let boot = mft_io::read_boot_params_io(&mut disk)?;
+        if writable && (boot.cluster_size as usize) < disk.sector() {
+            // Windows makes no such volumes; one sector would hold blocks of several files.
+            let why = format!("blocks of {} bytes on larger sectors", boot.cluster_size);
+            return Err(Error::refused(why));
+        }
+        // A log that cannot be read is no reason to keep files from being read.
+        let mut journal = journal(&mut disk).unwrap_or(None);
+        let size = disk.size();
+        let last = match journal.as_mut().map(|j| j.last(&mut disk.raw, size)) {
+            Some(Err(_)) => {
+                journal = None;
+                None
+            }
+            last => last.transpose()?.flatten(),
+        };
+        // Without the mark somebody else has closed the disk since then, unless the mark itself was
+        // being changed.
+        let (mark, sector) = (mft_io::mft_record_offset(&boot, 3), disk.sector() as u64);
+        let mark = mark / sector * sector..mark.saturating_add(boot.file_record_size);
+        let open = fsck::is_dirty_io(&mut disk).unwrap_or(true);
+        let last = last.filter(|all| open || all.iter().any(|c| mark.contains(&c.at)));
+        if let Some(changes) = last {
+            // Read only, they stay in memory and the disk is left as it is.
+            disk.take_up(changes);
+            if writable {
+                disk.commit()?;
+                disk.journal = journal.take();
+                disk.map = map(&mut disk)?;
+                fsck::clear_dirty_io(&mut disk)?;
+                disk.commit()?;
+                journal = disk.journal.take();
+                journal.iter_mut().try_for_each(|j| j.erase(&mut disk.raw))?;
+            }
+        }
+        disk.journal = journal;
+        read::read_volume_info(&mut disk)?;
+        if writable {
+            table_is_sure(&mut disk)?;
+            own_is_in_use(&mut disk)?;
+            fsck::prepare_rw_mount_io(&mut disk)?;
+        }
+        Ok(Volume {
+            disk,
+            writable,
+            marked: false,
+            broken: false,
+            free: None,
+            items: HashMap::new(),
+            whole: HashSet::new(),
+        })
+    }
+}

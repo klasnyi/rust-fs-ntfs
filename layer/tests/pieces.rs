@@ -207,9 +207,11 @@ fn a_ring_of_folders_is_not_walked_for_ever() {
     std::thread::spawn(move || {
         v.remove(ROOT, "файл").unwrap();
         let lost = v.write(id, 0, b"text").is_err();
-        // Whoever opens them one by one comes back to the first, for ever.
-        let a = v.find(ROOT, "a").unwrap();
-        assert!((0..9).try_fold(a, |up, i| v.find(up, ["b", "c"][i % 2])).is_err());
+        // Whoever opens them one by one comes back to the first, for ever; the first one does not know its name in the root.
+        let first = v.find(ROOT, "a");
+        assert!(first
+            .and_then(|a| (0..9).try_fold(a, |up, i| v.find(up, ["b", "c"][i % 2])))
+            .is_err());
         done.send(lost).unwrap();
     });
     assert!(wait

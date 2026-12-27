@@ -398,6 +398,10 @@ impl<R: Raw> BlockIo for Disk<R> {
     fn write_all_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
         self.check(offset, buf.len())?;
         let (s, end) = (self.sector as u64, offset + buf.len() as u64);
+        if offset < s && self.map.cluster > 0 {
+            // It never changes while a volume is open: something damaged has led here.
+            return Err("a change of the first sector".into());
+        }
         let step = if self.map.bitmaps.iter().any(|&(a, b)| offset < b && end > a) {
             Step::Bits
         } else {

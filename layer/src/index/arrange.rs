@@ -27,6 +27,7 @@ pub fn number(b: &[u8], at: usize, n: usize) -> Result<u64> {
 /// The entries of one node, whose head is at `head`, and the block below the end of it.
 pub fn entries(node: &[u8], head: usize) -> Result<Node> {
     let (mut all, mut at) = (Vec::new(), head + number(node, head, 4)? as usize);
+    let end = head + number(node, head + 4, 4)? as usize;
     loop {
         let (length, marks) = (number(node, at + 8, 2)? as usize, number(node, at + 12, 2)? as u16);
         let below = marks & BELOW != 0;
@@ -35,7 +36,15 @@ pub fn entries(node: &[u8], head: usize) -> Result<Node> {
         }
         let own = at + length - 8 * below as usize;
         let child = if below { Some(number(node, own, 8)?) } else { None };
-        if marks & LAST != 0 {
+        // Whoever reads past what is wrong here does not see some of the names, and says nothing.
+        let last = marks & LAST != 0;
+        let key = if last { 0 } else { number(node, at + 10, 2)? as usize };
+        if last && at + length != end
+            || !last && (key != 0x42 + 2 * number(node, at + 0x50, 1)? as usize || at + 16 + key > own)
+        {
+            return Err(Error::io("a damaged list of a folder"));
+        }
+        if last {
             return Ok((all, child));
         }
         let mut bytes = node[at..own].to_vec();
@@ -78,6 +87,11 @@ fn split(level: &[Entry], (room, choice): Plan, away: &[u64]) -> Vec<usize> {
             taken <= room
         });
         let fits = fits.count();
+        if fits == 0 {
+            // Longer than a block: `arrange` takes no node without names.
+            nodes.push(0);
+            return nodes;
+        }
         if from + fits == level.len() {
             nodes.push(fits);
             return nodes;

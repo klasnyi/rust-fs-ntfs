@@ -593,6 +593,12 @@ pub fn next_sequence_for_allocation_io<T: BlockIo + ?Sized>(
     let mut slot = vec![0u8; params.file_record_size as usize];
     io.read_exact_at(offset, &mut slot)
         .map_err(|e| format!("read record {record_number} for its sequence: {e}"))?;
+    // A damaged $MFT:$BITMAP calls a live record free: a new one written here would cost its file.
+    if slot.starts_with(FILE_MAGIC) && record_flags(&slot) & MFT_FLAG_IN_USE != 0 {
+        return Err(Error::io(format!(
+            "record {record_number} is marked free and is in use"
+        )));
+    }
     Ok(next_sequence_for_slot(&slot))
 }
 

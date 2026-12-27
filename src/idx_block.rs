@@ -361,6 +361,13 @@ pub(crate) fn load_index_io<T: BlockIo + ?Sized>(
             .ok_or(Error::io("no value_length"))? as usize;
         record[bm_attr.attr_offset + off..bm_attr.attr_offset + off + len].to_vec()
     } else {
+        // One bit per block, padded to eight bytes: a damaged length must not become memory.
+        let size = bm_attr.non_resident_value_length.unwrap_or(0);
+        if data_length > io.size() || size > data_length.div_ceil(block_size).div_ceil(64) * 8 {
+            return Err(Error::io(format!(
+                "$Bitmap:{index_name} is longer than its index"
+            )));
+        }
         crate::read::read_attribute_value(
             io,
             parent_record_number,

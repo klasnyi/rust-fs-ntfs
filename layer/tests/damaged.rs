@@ -1,0 +1,338 @@
+//! One damaged place each: what `broken` meets once in many thousands of disks.
+
+use fs_ntfs::attr_io::{self, AttrType};
+use fs_ntfs::block_io::BlockIo;
+use fs_ntfs::{bitmap, idx_block, index_io, mft_bitmap, mft_io};
+use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::format::format;
+use ntfs_layer::volume::{Id, Volume, ROOT};
+use std::sync::{Arc, Mutex};
+
+const SIZE: u64 = 48 << 20;
+const RECORD: u64 = 0xffff_ffff_ffff;
+
+#[derive(Clone)]
+struct Ram(Arc<Mutex<Vec<u8>>>);
+impl Raw for Ram {
+    fn read(&mut self, o: u64, b: &mut [u8]) -> Result<(), String> {
+        b.copy_from_slice(&self.0.lock().unwrap()[o as usize..o as usize + b.len()]);
+        Ok(())
+    }
+    fn write(&mut self, o: u64, b: &[u8]) -> Result<(), String> {
+        self.0.lock().unwrap()[o as usize..o as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+    fn barrier(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+impl Ram {
+    fn disk(&self) -> Disk<Ram> {
+        Disk::new(self.clone(), SIZE, 512).unwrap()
+    }
+    fn open(&self) -> Result<Volume<Ram>, String> {
+        Volume::open(self.disk(), true).map_err(|e| e.to_string())
+    }
+    /// Changes a record as damage would, its checks stay good.
+    fn spoil(&self, record: u64, how: impl FnOnce(&mut Vec<u8>)) {
+        let mut d = self.disk();
+        let (_, mut r) = mft_io::read_mft_record_io(&mut d, record).unwrap();
+        how(&mut r);
+        mft_io::update_mft_record_io(&mut d, record, |now| {
+            now.copy_from_slice(&r);
+            Ok(())
+        })
+        .unwrap();
+        d.commit().unwrap();
+    }
+}
+
+/// A disk with the files «one» and «two», both of two pieces, and with a folder.
+fn disk() -> (Ram, [Id; 3]) {
+    let ram = Ram(Arc::new(Mutex::new(vec![0; SIZE as usize])));
+    format(ram.clone(), SIZE, 512, "").unwrap();
+    let mut v = ram.open().unwrap();
+    let [one, two] = ["one", "two"].map(|n| v.create(ROOT, n, false).unwrap());
+    for i in 0..2 {
+        for (id, byte) in [(one, 1), (two, 2)] {
+            v.write(id, i * 4096, &[byte; 4096]).unwrap();
+            v.sync().unwrap();
+        }
+    }
+    let folder = v.create(ROOT, "folder", true).unwrap();
+    v.close().unwrap();
+    (ram, [one, two, folder])
+}
+
+fn content(v: &mut Volume<Ram>, id: Id) -> Result<Vec<u8>, String> {
+    let mut b = vec![0; 8192];
+    let n = v.read(id, 0, &mut b).map_err(|e| e.to_string())?;
+    b.truncate(n);
+    Ok(b)
+}
+
+/// Where the pieces of the content are told in the record.
+fn pieces(r: &[u8], kind: AttrType) -> usize {
+    let a = attr_io::find_attribute(r, kind, None).unwrap();
+    a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap())
+}
+
+#[test]
+fn a_name_that_leads_to_another_file_does_not_cost_that_file() {
+    let (ram, [.., folder]) = disk();
+    let mut v = ram.open().unwrap();
+    v.recall(&[folder]).unwrap();
+    let [_, y] = ["x", "y"].map(|n| v.create(folder, n, false).unwrap());
+    let other = v.create(folder, "other", true).unwrap();
+    v.write(y, 0, &[2; 8192]).unwrap();
+    v.close().unwrap();
+    ram.spoil(folder & RECORD, |r| {
+        let e = index_io::find_index_entry(r, "x", None).unwrap().unwrap();
+        r[e.record_offset..e.record_offset + 8].copy_from_slice(&y.to_le_bytes());
+    });
+    let mut v = ram.open().unwrap();
+    v.recall(&[folder]).unwrap();
+    assert!(v.remove(folder, "x").is_err());
+    assert!(v.rename(folder, "x", ROOT, "x", false).is_err());
+    assert!(v.rename(folder, "other", folder, "x", true).is_err());
+    let mut seen = Vec::new();
+    v.look(folder, |i| seen.push((i.name, i.id))).unwrap();
+    assert_eq!(
+        (&seen[1].0[..], seen[1].1, seen[2].1),
+        ("x", y - (1 << 48), y),
+        "{seen:?} {other}"
+    );
+    assert!(v.recall(&[seen[1].1]).is_ok() && v.write(seen[1].1, 0, b"lost").is_err());
+    assert!(content(&mut v, seen[1].1).is_err());
+    v.recall(&[y]).unwrap();
+    assert_eq!(content(&mut v, y).unwrap(), [2; 8192]);
+}
+
+#[test]
+fn nothing_is_written_where_the_disk_keeps_its_own() {
+    let (ram, [one, ..]) = disk();
+    let mut d = ram.disk();
+    let boot = mft_io::read_boot_params_io(&mut d).unwrap();
+    // The first piece of the file is now at $MFT: one byte tells how long it is, two where it lies.
+    ram.spoil(one & RECORD, |r| {
+        let at = pieces(r, AttrType::Data);
+        assert_eq!(r[at], 0x21);
+        r[at + 2..at + 4].copy_from_slice(&(boot.mft_lcn as u16).to_le_bytes());
+    });
+    let mut v = ram.open().unwrap();
+    v.recall(&[one]).unwrap();
+    assert!(v.write(one, 0, b"over the file table").is_err());
+    v.close().unwrap();
+    assert!(ram.open().is_ok(), "the file table is as it was");
+
+    // The first sector is never a place for anything.
+    assert!(v.disk.write_all_at(0, &[0; 512]).is_err() && v.disk.write_all_at(100, &[0; 9]).is_err());
+
+    // The map calls the file table free.
+    let (ram, _) = disk();
+    let mut d = ram.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let mut byte = [0];
+    let at = map.runs[0].lcn.unwrap() * 4096 + boot.mft_lcn / 8;
+    d.read_exact_at(at, &mut byte).unwrap();
+    d.write_all_at(at, &[byte[0] & !(1 << (boot.mft_lcn % 8))]).unwrap();
+    d.commit().unwrap();
+    assert!(ram.open().is_err());
+    assert!(Volume::open(ram.disk(), false).is_ok(), "it can still be read");
+}
+
+#[test]
+fn a_record_in_use_is_not_taken_though_its_map_calls_it_free() {
+    let (ram, [one, ..]) = disk();
+    let mut d = ram.disk();
+    let map = mft_bitmap::locate_io(&mut d).unwrap();
+    mft_bitmap::free_io(&mut d, &map, one & RECORD).unwrap();
+    d.commit().unwrap();
+    let mut v = ram.open().unwrap();
+    assert!(v.create(ROOT, "new", false).is_err());
+    v.recall(&[one]).unwrap();
+    assert_eq!(content(&mut v, one).unwrap(), [1; 8192]);
+}
+
+#[test]
+fn a_file_with_a_lost_piece_is_not_read_as_zeros_nor_written() {
+    let (ram, [one, ..]) = disk();
+    // The second piece is not told any more.
+    ram.spoil(one & RECORD, |r| {
+        let at = pieces(r, AttrType::Data);
+        r[at + 4] = 0;
+    });
+    let mut v = ram.open().unwrap();
+    v.recall(&[one]).unwrap();
+    assert!(content(&mut v, one).is_err());
+    assert!(v.write(one, 8192, b"longer").is_err() && v.set_size(one, 10_000).is_err());
+}
+
+#[test]
+fn the_journal_is_no_longer_than_the_log() {
+    let (ram, _) = disk();
+    let length = |r: &[u8]| (pieces(r, AttrType::Data) + 1, r[pieces(r, AttrType::Data)]);
+    let before = ram.0.lock().unwrap().clone();
+    // One byte: the log seems to go on over the files behind it.
+    ram.spoil(2, |r| {
+        let (at, sizes) = length(r);
+        assert_eq!(sizes & 15, 2, "two bytes for the length");
+        r[at + 1] += 4;
+    });
+    let end = {
+        let (_, r) = mft_io::read_mft_record_io(&mut ram.disk(), 2).unwrap();
+        let a = attr_io::find_attribute(&r, AttrType::Data, None).unwrap();
+        let runs = fs_ntfs::data_runs::decode_runs(&r[pieces(&r, AttrType::Data)..]).unwrap();
+        (runs[0].lcn.unwrap() * 4096 + a.non_resident_value_length.unwrap()) as usize
+    };
+    if let Ok(mut v) = ram.open() {
+        for i in 0..4 {
+            let id = v.create(ROOT, &format!("new {i}"), false).unwrap();
+            v.write(id, 0, b"small").unwrap();
+            v.sync().unwrap();
+        }
+    }
+    let after = ram.0.lock().unwrap();
+    let journal = |d: &[u8]| d[end..].windows(8).filter(|w| w == b"DISKLOG1").count();
+    assert_eq!(
+        (journal(&before), journal(&after)),
+        (0, 0),
+        "it is written past the log"
+    );
+}
+
+#[test]
+fn the_file_table_and_its_copy_tell_the_same() {
+    let (ram, _) = disk();
+    let mut d = ram.disk();
+    let boot = mft_io::read_boot_params_io(&mut d).unwrap();
+    // Only the first one, past the engine, which would write the copy too.
+    let at = (boot.mft_lcn * boot.cluster_size) as usize;
+    let place = pieces(&mft_io::read_mft_record_io(&mut d, 0).unwrap().1, AttrType::Bitmap);
+    ram.0.lock().unwrap()[at + place + 2] ^= 1;
+    assert!(ram.open().is_err());
+    assert!(Volume::open(ram.disk(), false).is_ok(), "it can still be read");
+}
+
+/// Not damaged, but only read as well: Windows comes back to what it remembers of the disk. It writes «WAKE» when it has.
+#[test]
+fn a_disk_of_a_sleeping_windows_is_only_read() {
+    let (ram, _) = disk();
+    let mut v = ram.open().unwrap();
+    let id = v.create(ROOT, "hiberfil.sys", false).unwrap();
+    for (head, sleeps) in [
+        (b"HIBR", true),
+        (b"hibr", true),
+        (b"\0\0\0\0", false),
+        (b"WAKE", false),
+        (b"RSTR", true),
+    ] {
+        v.recall(&[id]).unwrap();
+        v.write(id, 0, &[&head[..], &[0; 9000]].concat()).unwrap();
+        v.close().unwrap();
+        assert_eq!(ram.open().is_err(), sleeps, "{head:?}");
+        assert!(Volume::open(ram.disk(), false).is_ok());
+    }
+}
+
+/// The entries of the list in the record of a folder: where each begins, its length and its marks.
+fn root(r: &[u8]) -> (usize, Vec<(usize, usize, u8)>) {
+    let a = attr_io::find_attribute(r, AttrType::IndexRoot, Some("$I30")).unwrap();
+    let start = attr_io::resident_value_start(&a).unwrap();
+    let (mut at, mut all) = (start + 16 + r[start + 16] as usize, Vec::new());
+    loop {
+        let length = usize::from(u16::from_le_bytes([r[at + 8], r[at + 9]]));
+        all.push((at, length, r[at + 12]));
+        if r[at + 12] & 2 != 0 {
+            return (start, all);
+        }
+        at += length;
+    }
+}
+
+/// A folder with so many files that its list has blocks below blocks.
+fn with_files(ram: &Ram, name: &str, files: usize) -> Id {
+    let mut v = ram.open().unwrap();
+    let folder = v.create(ROOT, name, true).unwrap();
+    for i in 0..files {
+        v.create(
+            folder,
+            &format!("{name}: a photograph with a long name {i:04}.jpg"),
+            false,
+        )
+        .unwrap();
+    }
+    v.close().unwrap();
+    folder
+}
+
+/// Neither the list is told as if it were whole, nor names change in it.
+fn refused(ram: &Ram, folder: Id, why: &str) {
+    let mut v = ram.open().unwrap();
+    v.recall(&[folder]).unwrap();
+    assert!(v.look(folder, |_| {}).is_err(), "{why}: nothing is said of it");
+    v.recall(&[folder]).unwrap();
+    assert!(v.create(folder, "new", false).is_err(), "{why}: a new name");
+    v.close().unwrap();
+}
+
+#[test]
+fn a_list_with_something_missing_is_not_told_as_whole() {
+    let (ram, [.., small]) = disk();
+    let long = with_files(&ram, "long", 400);
+    let whole = ram.0.lock().unwrap().clone();
+    let again = || *ram.0.lock().unwrap() = whole.clone();
+    ram.open().unwrap().look(long, |_| {}).unwrap();
+
+    ram.spoil(small & RECORD, |r| {
+        let (start, _) = root(r);
+        r[start + 8..start + 12].fill(0);
+    });
+    refused(&ram, small, "blocks of no length");
+
+    again();
+    ram.spoil(long & RECORD, |r| {
+        let (_, all) = root(r);
+        assert!(all.len() > 1 && all[0].2 == 1);
+        r[all[0].0 + 12] = 0;
+    });
+    refused(&ram, long, "a name without the block below it");
+
+    // The way to a part of the list goes past its head, to one block below it.
+    again();
+    let mut d = ram.disk();
+    let blocks = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
+    ram.spoil(long & RECORD, |r| {
+        let &(at, length, _) = root(r).1.last().unwrap();
+        let child = |b: &[u8], end: usize| u64::from_le_bytes(b[end - 8..end].try_into().unwrap());
+        let head = idx_block::read_indx_block_io(&mut d, &blocks, child(r, at + length)).unwrap();
+        assert_eq!(head[0x18 + 12], 1, "the list is not deep enough");
+        let first = 0x18 + head[0x18] as usize;
+        let below = child(
+            &head,
+            first + usize::from(head[first + 8]) + (usize::from(head[first + 9]) << 8),
+        );
+        r[at + length - 8..at + length].copy_from_slice(&below.to_le_bytes());
+    });
+    refused(&ram, long, "a part of the list nothing leads to");
+}
+
+#[test]
+fn the_names_of_another_folder_are_not_told_as_its_own() {
+    let (ram, _) = disk();
+    let [a, b] = ["a", "b"].map(|name| with_files(&ram, name, 12));
+    let runs = |r: &[u8]| {
+        let l = attr_io::find_attribute(r, AttrType::IndexAllocation, Some("$I30")).unwrap();
+        (l.attr_offset + usize::from(l.non_resident_mapping_pairs_offset.unwrap()))..l.attr_offset + l.attr_length
+    };
+    let (_, other) = mft_io::read_mft_record_io(&mut ram.disk(), b & RECORD).unwrap();
+    ram.spoil(a & RECORD, |r| {
+        let (to, from) = (runs(r), runs(&other));
+        assert_eq!(to.len(), from.len());
+        r[to].copy_from_slice(&other[from]);
+    });
+    refused(&ram, a, "names of another folder");
+    let mut seen = 0;
+    ram.open().unwrap().look(b, |_| seen += 1).unwrap();
+    assert_eq!(seen, 12);
+}
