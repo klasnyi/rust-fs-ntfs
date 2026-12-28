@@ -511,3 +511,55 @@ fn a_disk_with_a_bad_place_is_opened_for_reading() {
         assert_eq!(v.list(ROOT).unwrap().len(), 1, "{what}");
     }
 }
+
+/// Whichever write fails while the disk is being closed, the next change is not made on a disk that is called closed.
+#[test]
+fn after_a_failed_closing_the_next_change_marks_the_disk_again() {
+    let start = empty();
+    let work = |r: &Ram| {
+        let mut v = r.open(true).unwrap();
+        v.create(ROOT, "a", false).unwrap();
+        v.sync().unwrap();
+        v
+    };
+    let whole = Ram::new(start.data());
+    let mut v = work(&whole);
+    let writes = whole.count(|| v.close().unwrap());
+    let mut failed = 0;
+    for n in 0..writes {
+        let r = Ram::new(start.data());
+        let mut v = work(&r);
+        r.power(n, true);
+        failed += v.close().is_err() as usize;
+        r.power(usize::MAX, false);
+        v.create(ROOT, "b", false).unwrap();
+        v.sync().unwrap();
+        let dirty = fsck::is_dirty_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+        assert!(dirty, "failed at {n}");
+        drop(v);
+        let mut v = r.open(true).unwrap_or_else(|e| panic!("failed at {n}: {e}"));
+        assert_eq!(v.list(ROOT).unwrap().len(), 2, "failed at {n}");
+    }
+    assert!(failed > 0);
+}
+
+/// It has failed once and is sound: nobody is told that it was taken out without ejecting.
+#[test]
+fn a_disk_that_failed_for_a_moment_is_opened_for_writing() {
+    let r = empty();
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut d).unwrap();
+    let map = map.runs[0].lcn.unwrap() * map.params.cluster_size;
+    let times = std::cell::Cell::new(0);
+    let (mut v, why) = Volume::open_as_it_may(|| {
+        r.0.lock().unwrap().bad = if times.replace(times.get() + 1) == 0 {
+            map..map + 512
+        } else {
+            0..0
+        };
+        Ok(Disk::new(r.clone(), SIZE, 512)?)
+    })
+    .unwrap();
+    assert_eq!(why, None);
+    v.create(ROOT, "a", false).unwrap();
+}

@@ -218,3 +218,52 @@ fn a_ring_of_folders_is_not_walked_for_ever() {
         .recv_timeout(std::time::Duration::from_secs(20))
         .expect("it goes round for ever"));
 }
+
+/// Blocks that lie side by side are read at once. From any place and of any length it has to be what was written, over the ends of
+/// pieces and past the end of what has been written.
+#[test]
+fn any_part_of_a_file_reads_the_same() {
+    let (mut v, _) = volume();
+    let (id, other) = (
+        v.create(ROOT, "файл", false).unwrap(),
+        v.create(ROOT, "сосед", false).unwrap(),
+    );
+    let mut all: Vec<u8> = Vec::new();
+    // Pieces of 1, 9, 17… blocks with somebody else's between them.
+    for i in 0..8 {
+        let piece: Vec<u8> = (0..(1 + i * 8) * 4096)
+            .map(|n| ((n / 7 + i * 31) % 251) as u8)
+            .collect();
+        v.write(id, all.len() as u64, &piece).unwrap();
+        v.write(other, i as u64 * 4096, &[9; 4096]).unwrap();
+        v.sync().unwrap();
+        all.extend(piece);
+    }
+    // Windows notes how much of a file has been written; what lies behind that is of somebody else and reads as zeros.
+    v.sync().unwrap();
+    let written = all.len() - 50_000;
+    mft_io::update_mft_record_io(&mut v.disk, id & RECORD, |r| {
+        let at = attr_io::find_attribute(r, AttrType::Data, None).unwrap().attr_offset + 0x38;
+        r[at..at + 8].copy_from_slice(&(written as u64).to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
+    v.forget_all();
+    all[written..].fill(0);
+    let mut dice = 7u64;
+    let mut roll = |n: usize| {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (dice >> 33) as usize % n
+    };
+    for _ in 0..3000 {
+        let at = roll(all.len() + 5000);
+        let most = [20, 5000, 300_000][roll(3)];
+        let mut b = vec![0xEE; 1 + roll(most)];
+        let n = v.read(id, at as u64, &mut b).unwrap();
+        let want = &all[at.min(all.len())..(at + b.len()).min(all.len())];
+        assert!(b[..n] == *want, "{} bytes from {at}", b.len());
+    }
+    whole(&mut v, "after that");
+}

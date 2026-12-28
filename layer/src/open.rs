@@ -7,6 +7,7 @@ use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::Error;
+use fs_ntfs::fsck::LogfileState;
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
 use std::collections::{HashMap, HashSet};
 
@@ -111,14 +112,18 @@ pub enum OnlyRead {
     SmallBlocks = 4,
 }
 
-/// The disk has been refused already; this only tells the reasons apart.
-fn reason<R: Raw>(disk: &mut Disk<R>) -> Result<OnlyRead> {
+/// The disk has been refused already; this only tells the reasons apart. `None`: there is none any more, it has failed for a moment.
+fn reason<R: Raw>(disk: &mut Disk<R>) -> Result<Option<OnlyRead>> {
     let small = (mft_io::read_boot_params_io(disk)?.cluster_size as usize) < disk.sector();
-    Ok(match fsck::hibernation_io(disk) {
-        _ if small => OnlyRead::SmallBlocks,
-        Ok(Some(_)) => OnlyRead::Asleep,
-        Ok(None) if is_sound(disk).is_ok() && fsck::logfile_state_io(disk).is_ok() => OnlyRead::NotClosed,
-        _ => OnlyRead::Damaged,
+    let asleep = fsck::hibernation_io(disk);
+    let sound = is_sound(disk).is_ok();
+    Ok(match (asleep, fsck::logfile_state_io(disk), fsck::is_dirty_io(disk)) {
+        _ if small => Some(OnlyRead::SmallBlocks),
+        (Ok(Some(_)), ..) => Some(OnlyRead::Asleep),
+        (Ok(None), Ok(log), Ok(dirty)) if sound => {
+            (dirty || matches!(log, LogfileState::Pending(_))).then_some(OnlyRead::NotClosed)
+        }
+        _ => Some(OnlyRead::Damaged),
     })
 }
 
@@ -135,13 +140,16 @@ impl<R: Raw> Volume<R> {
             Ok(volume) => return Ok((volume, None)),
             Err(e) => e,
         };
-        match Self::open(disk()?, false) {
-            Ok(volume) => Ok((volume, Some(reason(&mut disk()?)?))),
-            Err(_) => Err(why),
+        let Ok(volume) = Self::open(disk()?, false) else {
+            return Err(why);
+        };
+        match reason(&mut disk()?)? {
+            None => Ok((Self::open(disk()?, true)?, None)),
+            why => Ok((volume, why)),
         }
     }
 
-    /// Refused for writing, with nothing written: a volume not closed properly, by us or by
+    /// Refused for writing, and only what our journal had begun is written: a volume not closed properly, by us or by
     /// Windows, and one that a sleeping Windows will come back to.
     pub fn open(mut disk: Disk<R>, writable: bool) -> Result<Self> {
         // Nothing else may be needed before the journal is read: the power may have torn it.

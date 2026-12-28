@@ -130,9 +130,9 @@ impl<R: Raw> Volume<R> {
                 self.broken = true;
                 return Err(e);
             }
-            self.sync()?;
-            // Whatever comes next, a new change has to mark the volume again.
+            // Whatever comes next, a new change has to mark the volume again, also if the disk fails right now.
             self.marked = false;
+            self.sync()?;
             self.forget_journal()?;
         }
         Ok(())

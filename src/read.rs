@@ -1299,23 +1299,39 @@ fn read_nonresident_range<T: BlockIo + ?Sized>(
     let readable = data_size.min(init_size); // bytes past this read as zero
     let mut out = vec![0u8; (end - offset) as usize];
 
-    for vcn in (offset / cs)..=((end - 1) / cs) {
+    let (mut vcn, last) = (offset / cs, (end - 1) / cs);
+    while vcn <= last {
         let cluster_byte = vcn * cs;
+        let lcn = data_runs::vcn_to_lcn(&runs, vcn);
+        // Clusters that lie side by side are read at once: one by one a large
+        // file comes many times slower.
+        let mut n = 1;
+        while let Some(first) = lcn {
+            let next = vcn + n;
+            let beside = first.checked_add(n);
+            if next > last || beside.is_none() || data_runs::vcn_to_lcn(&runs, next) != beside {
+                break;
+            }
+            n += 1;
+        }
+        vcn += n;
         let win_start = offset.max(cluster_byte);
-        let win_end = end.min(cluster_byte + cs).min(readable);
+        let win_end = end.min(cluster_byte + n * cs).min(readable);
         if win_end <= win_start {
             continue; // beyond initialized_size or empty → stays zero
         }
-        if let Some(lcn) = data_runs::vcn_to_lcn(&runs, vcn) {
+        if let Some(lcn) = lcn {
+            // No cluster past the initialized size is read.
+            let need = (win_end - cluster_byte).div_ceil(cs) * cs;
             // Checked and bounded by the volume; see
             // `mft_io::cluster_span`.
-            let at = crate::mft_io::cluster_span(params, lcn, 0, 0, cs, io.size())?;
-            let mut cluster = vec![0u8; cs as usize];
-            io.read_exact_at(at, &mut cluster)?;
-            let in_cluster = (win_start - cluster_byte) as usize;
+            let at = crate::mft_io::cluster_span(params, lcn, 0, 0, need, io.size())?;
+            let mut clusters = vec![0u8; need as usize];
+            io.read_exact_at(at, &mut clusters)?;
+            let from = (win_start - cluster_byte) as usize;
             let n = (win_end - win_start) as usize;
             let out_off = (win_start - offset) as usize;
-            out[out_off..out_off + n].copy_from_slice(&cluster[in_cluster..in_cluster + n]);
+            out[out_off..out_off + n].copy_from_slice(&clusters[from..from + n]);
         }
         // else: sparse hole → leave zeros.
     }
