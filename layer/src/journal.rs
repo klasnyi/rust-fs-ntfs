@@ -8,6 +8,9 @@
 //! records are no longer valid, and nothing old is written over its changes.
 //!
 //! There are two places for records, taken in turn: while one is written, the other is whole.
+//!
+//! Some programs leave the log of Windows empty, all 0xFF. Windows makes a new one there, but with anything of ours in it asks for a
+//! full repair (seen on Windows, 28.12.2026). So in such a log every place is made empty again.
 
 use crate::disk::Raw;
 use sha2::{Digest, Sha256};
@@ -15,7 +18,7 @@ use sha2::{Digest, Sha256};
 type Result<T> = std::result::Result<T, String>;
 
 /// What Windows starts from; never written here.
-const HEAD: usize = 16 << 10;
+pub const HEAD: usize = 16 << 10;
 const MAGIC: &[u8; 8] = b"DISKLOG1";
 /// Magic, checksum, number of the record, number of sectors.
 const FIXED: usize = 8 + 32 + 8 + 4;
@@ -32,7 +35,11 @@ pub struct Journal {
     place: u64,
     /// The number of the next record.
     next: u64,
+    /// The log is an empty one, and so much of each place may hold something of ours.
+    empty: Option<[u64; 2]>,
 }
+
+const EMPTY: u8 = 0xFF;
 
 /// One sector: where it is, and what it will hold.
 pub struct Change {
@@ -57,8 +64,8 @@ fn number<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
 }
 
 impl Journal {
-    /// `None` for a log too small to hold anything of use.
-    pub fn new(log: Vec<(u64, u64)>, sector: usize) -> Option<Self> {
+    /// `None` for a log too small to hold anything of use. `head`: its first pages.
+    pub fn new(log: Vec<(u64, u64)>, sector: usize, head: &[u8]) -> Option<Self> {
         let size: u64 = log.iter().map(|r| r.1).sum();
         let place = (size.saturating_sub(HEAD as u64) / 2).min(PLACE_LIMIT) / sector as u64 * sector as u64;
         let whole = log.iter().all(|r| r.0 % sector as u64 == 0 && r.1 % sector as u64 == 0);
@@ -67,6 +74,7 @@ impl Journal {
             sector,
             place,
             next: 1,
+            empty: head.iter().all(|&b| b == EMPTY).then_some([place; 2]),
         })
     }
 
@@ -133,6 +141,10 @@ impl Journal {
         changes.iter().for_each(|c| b.extend_from_slice(&c.new));
         let sum = self.sum(raw, &b)?;
         b[8..40].copy_from_slice(&sum);
+        if let Some(used) = &mut self.empty {
+            let used = &mut used[(self.next % 2) as usize];
+            *used = (*used).max(b.len() as u64);
+        }
         self.pieces(self.start(self.next), b.len(), |at, r| raw.write(at, &b[r]))?;
         self.next += 1;
         Ok(())
@@ -188,10 +200,29 @@ impl Journal {
 
     /// Nothing is written down any more.
     pub fn erase<R: Raw>(&mut self, raw: &mut R) -> Result<()> {
-        let zeros = vec![0; self.sector];
+        // The beginning of a record is all of it, but not in an empty log.
+        let (fill, used) = self.empty.map_or((0, [self.sector as u64; 2]), |used| (EMPTY, used));
+        let block = vec![fill; 1 << 20];
         for place in 0..2 {
-            self.pieces(self.start(place), self.sector, |at, r| raw.write(at, &zeros[r]))?;
+            let mut done = 0;
+            while done < used[place as usize] {
+                let n = (used[place as usize] - done).min(block.len() as u64);
+                self.pieces(self.start(place) + done, n as usize, |at, r| raw.write(at, &block[r]))?;
+                done += n;
+            }
         }
-        raw.barrier()
+        raw.barrier()?;
+        self.empty = self.empty.map(|_| [0; 2]);
+        Ok(())
+    }
+
+    /// Nobody else works in an empty log: what a power cut has left there goes. `all`: the log is empty as a whole.
+    pub fn tidy<R: Raw>(&mut self, raw: &mut R, all: bool) -> Result<()> {
+        match self.empty {
+            Some(_) if all => self.empty = Some([0; 2]),
+            Some(_) => self.erase(raw)?,
+            None => {}
+        }
+        Ok(())
     }
 }

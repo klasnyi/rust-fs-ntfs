@@ -154,6 +154,11 @@ impl<R: Raw> Disk<R> {
         }
     }
 
+    /// Something was written past this.
+    pub fn forget(&mut self) {
+        self.cache.clear();
+    }
+
     /// The disk as it is now, whatever waits here.
     fn read_disk(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
         if buf.len() >= LARGE {

@@ -14,6 +14,7 @@ int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, 
 /// Opens an NTFS partition past macOS; without `writable` nothing is written. A disk that must not be written to is opened for reading
 /// all the same, and `only_read` says why: 1 Windows or this app has not closed it, 2 Windows sleeps and will come back to it,
 /// 3 it is damaged, or what would tell of that cannot be read, 4 its blocks are smaller than its sectors; otherwise it is 0.
+/// Opened only for reading, `only_read` says why some files may not be seen: 1, 2 or 3.
 /// `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
 int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, int *only_read, char *message, size_t room);
 

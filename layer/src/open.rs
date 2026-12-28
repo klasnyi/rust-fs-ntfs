@@ -1,13 +1,13 @@
 //! Opening a volume: what the power has left half done is finished, and a damaged disk is not written to.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::journal::Journal;
+use crate::journal::{Journal, HEAD};
 use crate::volume::{Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::Error;
-use fs_ntfs::fsck::LogfileState;
+use fs_ntfs::logfile::{CleanBecause, LogfileState};
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
 use std::collections::{HashMap, HashSet};
 
@@ -95,9 +95,12 @@ fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
         Some((r.lcn?.checked_mul(params.cluster_size)?, length))
     };
     let log: Option<Vec<_>> = runs.iter().map(place).collect();
-    Ok(log
-        .filter(|_| left == 0)
-        .and_then(|log| Journal::new(log, disk.sector())))
+    let Some(log) = log.filter(|l| left == 0 && l.first().is_some_and(|r| r.1 >= HEAD as u64)) else {
+        return Ok(None);
+    };
+    let mut head = vec![0; HEAD];
+    disk.read_exact_at(log[0].0, &mut head)?;
+    Ok(Journal::new(log, disk.sector(), &head))
 }
 
 /// Why a disk is only read.
@@ -112,16 +115,23 @@ pub enum OnlyRead {
     SmallBlocks = 4,
 }
 
-/// The disk has been refused already; this only tells the reasons apart. `None`: there is none any more, it has failed for a moment.
-fn reason<R: Raw>(disk: &mut Disk<R>) -> Result<Option<OnlyRead>> {
-    let small = (mft_io::read_boot_params_io(disk)?.cluster_size as usize) < disk.sector();
+/// Windows has the log open, but all it had to do is done. The disk was taken out while nothing went on, or that computer sleeps and will
+/// come back to what it remembers of the disk.
+fn is_open(log: &LogfileState) -> bool {
+    matches!(log, LogfileState::Clean(CleanBecause::CheckpointOnly))
+}
+
+/// Why the disk must not be written to; without `writing`, why some of its files may not be seen. `None`: there is no such reason.
+fn reason<R: Raw>(disk: &mut Disk<R>, writing: bool) -> Result<Option<OnlyRead>> {
+    let small = writing && (mft_io::read_boot_params_io(disk)?.cluster_size as usize) < disk.sector();
     let asleep = fsck::hibernation_io(disk);
     let sound = is_sound(disk).is_ok();
     Ok(match (asleep, fsck::logfile_state_io(disk), fsck::is_dirty_io(disk)) {
         _ if small => Some(OnlyRead::SmallBlocks),
         (Ok(Some(_)), ..) => Some(OnlyRead::Asleep),
         (Ok(None), Ok(log), Ok(dirty)) if sound => {
-            (dirty || matches!(log, LogfileState::Pending(_))).then_some(OnlyRead::NotClosed)
+            (dirty || matches!(log, LogfileState::Pending(_)) || writing && is_open(&log))
+                .then_some(OnlyRead::NotClosed)
         }
         _ => Some(OnlyRead::Damaged),
     })
@@ -143,11 +153,16 @@ impl<R: Raw> Volume<R> {
         let Ok(volume) = Self::open(disk()?, false) else {
             return Err(why);
         };
-        match reason(&mut disk()?)? {
+        match reason(&mut disk()?, true)? {
             // It fails now and then: the files are worth more than the reason.
             None => Ok(Self::open(disk()?, true).map_or((volume, Some(OnlyRead::Damaged)), |v| (v, None))),
             why => Ok((volume, why)),
         }
+    }
+
+    /// For reading, and why some files may not be seen: Windows keeps the last ones only in its log, if it had no time to do more.
+    pub fn open_to_read(disk: impl Fn() -> Result<Disk<R>>) -> Result<(Self, Option<OnlyRead>)> {
+        Ok((Self::open(disk()?, false)?, reason(&mut disk()?, false)?))
     }
 
     /// Refused for writing, and only what our journal had begun is written: a volume not closed properly, by us or by
@@ -195,6 +210,14 @@ impl<R: Raw> Volume<R> {
         read::read_volume_info(&mut disk)?;
         if writable {
             is_sound(&mut disk)?;
+            let log = fsck::logfile_state_io(&mut disk);
+            if let Some(j) = &mut disk.journal {
+                j.tidy(&mut disk.raw, matches!(log, Ok(LogfileState::Empty)))?;
+                disk.forget();
+            }
+            if log.is_ok_and(|l| is_open(&l)) {
+                return Err(Error::refused("Windows has not closed the disk"));
+            }
             fsck::prepare_rw_mount_io(&mut disk)?;
         }
         Ok(Volume {

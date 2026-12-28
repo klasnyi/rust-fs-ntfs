@@ -2,9 +2,10 @@
 
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck;
+use fs_ntfs::logfile::{CleanBecause, LogfileState};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
-use ntfs_layer::volume::{Volume, ROOT};
+use ntfs_layer::volume::{OnlyRead, Volume, ROOT};
 use std::sync::{Arc, Mutex};
 
 const SIZE: u64 = 16 << 20;
@@ -247,4 +248,93 @@ fn a_cut_after_the_disk_was_closed_costs_none_of_the_files_there() {
         );
     }
     assert!(later > 10, "{later}");
+}
+
+/// The disk as ntfs-3g and many programs built on it leave it: the log of Windows is all 0xFF.
+fn start_with_an_empty_log() -> Vec<u8> {
+    let r = disk(start(), usize::MAX);
+    let at = log(&r);
+    let len = fs_ntfs::read::read_stat(&mut Disk::new(r.clone(), SIZE, 512).unwrap(), 2)
+        .unwrap()
+        .size as usize;
+    let mut all = data(&r);
+    all[at..at + len].fill(0xFF);
+    all
+}
+
+fn log_state(r: &Ram) -> LogfileState {
+    fsck::logfile_state_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap()
+}
+
+#[test]
+fn an_empty_log_is_left_empty() {
+    // With anything of ours in it Windows asks for a full repair (seen 28.12.2026).
+    let r = disk(start_with_an_empty_log(), usize::MAX);
+    assert_eq!(log_state(&r), LogfileState::Empty);
+    work(&r).unwrap();
+    assert_eq!(log_state(&r), LogfileState::Empty);
+    let r = disk(start_with_an_empty_log(), usize::MAX);
+    work_with_rests(&r, &mut 0).unwrap();
+    assert_eq!(log_state(&r), LogfileState::Empty);
+    // The power has gone off in the middle of the very first record.
+    let at = log(&r) + HEAD + 1024;
+    r.0.lock().unwrap().0[at..at + 512].fill(0);
+    open(&r, true).unwrap().close().unwrap();
+    assert_eq!(log_state(&r), LogfileState::Empty);
+}
+
+#[test]
+fn a_disk_with_an_empty_log_cut_anywhere_opens_whole() {
+    let before = start_with_an_empty_log();
+    let whole = disk(before.clone(), usize::MAX);
+    work_with_rests(&whole, &mut 0).unwrap();
+    let writes = usize::MAX - whole.0.lock().unwrap().1;
+    for n in (0..writes).step_by(3) {
+        let (r, mut safe) = (disk(before.clone(), n), 0);
+        assert!(work_with_rests(&r, &mut safe).is_err(), "cut at {n} of {writes}");
+        r.0.lock().unwrap().1 = usize::MAX;
+        let mut v = open(&r, true).unwrap_or_else(|e| panic!("cut at {n} of {writes}: {e}"));
+        assert_eq!(log_state(&r), LogfileState::Empty, "cut at {n}");
+        let folder = v.find(ROOT, "папка").unwrap();
+        assert!(
+            v.list(folder).unwrap().len() >= 100 + safe,
+            "cut at {n}: files are gone"
+        );
+        v.create(ROOT, "после", false).unwrap();
+        v.close().unwrap();
+        let report = fsck::check_io(&mut Disk::new(r, SIZE, 512).unwrap()).unwrap();
+        assert!(
+            !report.dirty && report.findings.is_empty(),
+            "cut at {n}: {:?}",
+            report.findings
+        );
+    }
+}
+
+/// A disk at rest in Windows and taken out without ejecting; the same if that computer only sleeps.
+#[test]
+fn a_disk_windows_has_open_is_only_read() {
+    let r = disk(start(), usize::MAX);
+    let at = log(&r);
+    for page in [at, at + 4096] {
+        let mut s = r.0.lock().unwrap();
+        let area = page + usize::from(u16::from_le_bytes([s.0[page + 0x18], s.0[page + 0x19]]));
+        assert_eq!(s.0[area + 0x0E] & 2, 2, "the mark of a closed log");
+        s.0[area + 0x0E] &= !2;
+    }
+    assert_eq!(log_state(&r), LogfileState::Clean(CleanBecause::CheckpointOnly));
+    let before = data(&r);
+    assert!(open(&r, true).is_err());
+    let disk = || Ok(Disk::new(r.clone(), SIZE, 512).unwrap());
+    assert_eq!(Volume::open_as_it_may(disk).unwrap().1, Some(OnlyRead::NotClosed));
+    // All its files are there, so nothing stands in the way of reading them.
+    assert_eq!(Volume::open_to_read(disk).unwrap().1, None);
+    // Now the log holds what has not reached the disk: some files may not be seen.
+    for page in [at, at + 4096] {
+        r.0.lock().unwrap().0[page + 0x10..page + 0x14].fill(9);
+    }
+    assert!(matches!(log_state(&r), LogfileState::Pending(_)));
+    assert_eq!(Volume::open_to_read(disk).unwrap().1, Some(OnlyRead::NotClosed));
+    r.0.lock().unwrap().0 = before;
+    assert_eq!(Volume::open_to_read(disk).unwrap().1, None);
 }

@@ -190,7 +190,11 @@ impl<R: Raw> Volume<R> {
             if !fsck::is_dirty_io(&mut self.disk)? {
                 self.forget_journal()?;
             }
-            self.attempt(|d| fsck::set_dirty_io(d))?;
+            // Programs that follow the changes by the journal of Windows (backup, search) have to look through the disk anew.
+            self.attempt(|d| {
+                fsck::retire_usn_journal_io(d)?;
+                fsck::set_dirty_io(d)
+            })?;
             self.sync()?;
             self.marked = true;
         }

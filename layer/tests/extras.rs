@@ -497,3 +497,31 @@ fn what_onedrive_keeps_in_step_is_not_a_link() {
     let whole = v.find(ROOT, "здесь.bin").unwrap();
     assert!(v.read(whole, 0, &mut all).unwrap() == 9000 && all == [7; 9000]);
 }
+
+/// Backup and search in Windows follow the changes by its own journal. We write nothing there, so it has to be begun anew.
+#[test]
+fn a_journal_of_changes_is_told_that_it_has_missed_some() {
+    let (v, r) = volume();
+    let mut v = again(v, &r);
+    let flags = |v: &mut Volume<Ram>| read::read_volume_info(&mut v.disk).unwrap().flags;
+    v.create(ROOT, "до", false).unwrap();
+    v.close().unwrap();
+    assert_eq!(flags(&mut v) & 9, 0, "there is no such journal yet");
+    // Nobody but Windows makes it, so a neighbour gets its name.
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let (old, new) = (utf16("$Reparse"), utf16("$UsnJrnl"));
+    let mut all = r.0.lock().unwrap();
+    let places: Vec<_> = (0..all.len() - old.len())
+        .step_by(2)
+        .filter(|&i| all[i..].starts_with(&old))
+        .collect();
+    assert!(places.len() > 1);
+    places
+        .iter()
+        .for_each(|&at| all[at..at + new.len()].copy_from_slice(&new));
+    drop(all);
+    let mut v = open(&r);
+    v.create(ROOT, "после", false).unwrap();
+    v.close().unwrap();
+    assert_eq!(flags(&mut v) & 9, 8);
+}

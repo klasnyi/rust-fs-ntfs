@@ -385,7 +385,7 @@ fn a_record_that_points_outside_the_files_is_not_ours() {
     let log = start.data().windows(4).position(|w| w == b"RSTR").unwrap() as u64;
     for at in [0, SIZE, SIZE - 100, 8192 + 7, u64::MAX - 511] {
         let mut r = Ram::new(start.data());
-        let mut journal = Journal::new(vec![(log, 3 << 20)], 512).unwrap();
+        let mut journal = Journal::new(vec![(log, 3 << 20)], 512, &[0; 16]).unwrap();
         journal
             .write(
                 &mut r,
@@ -607,4 +607,20 @@ fn a_disk_that_fails_now_and_then_still_gives_its_files() {
     .unwrap();
     assert_eq!((times.get(), why), (4, Some(OnlyRead::Damaged)));
     assert!(v.list(ROOT).is_ok());
+}
+
+#[test]
+fn a_read_that_fails_once_does_not_cost_the_journal() {
+    let r = empty();
+    let mut v = r.open(true).unwrap();
+    let id = v.create(ROOT, "a", false).unwrap();
+    v.write(id, 0, &[1; 3000]).unwrap();
+    v.sync().unwrap();
+    v.create(ROOT, "b", false).unwrap();
+    r.0.lock().unwrap().bad = 0..SIZE;
+    assert!(v.sync().is_err());
+    r.0.lock().unwrap().bad = 0..0;
+    assert!(v.disk.journal.is_some());
+    v.create(ROOT, "c", false).unwrap();
+    v.sync().unwrap();
 }

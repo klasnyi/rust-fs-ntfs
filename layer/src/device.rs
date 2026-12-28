@@ -154,7 +154,7 @@ pub unsafe extern "C" fn disks_open_ntfs(
         let disk = || Ok(Disk::new(device(), size, sector)?);
         let (opened, why) = match writable {
             true => Volume::open_as_it_may(disk)?,
-            false => (Volume::open(disk()?, false)?, None),
+            false => Volume::open_to_read(disk)?,
         };
         *only_read = why.map_or(0, |w| w as c_int);
         *volume = Box::into_raw(Box::new(Open {

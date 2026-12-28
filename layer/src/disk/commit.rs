@@ -90,11 +90,17 @@ impl<R: Raw> Disk<R> {
         let Some(mut journal) = self.journal.take() else {
             return Ok(());
         };
-        let mut done = Ok(());
+        let done = self.write_to(&mut journal, waiting);
+        self.journal = Some(journal);
+        done
+    }
+
+    fn write_to(&mut self, journal: &mut Journal, waiting: &BTreeMap<u64, Waiting>) -> Result<(), String> {
         let count = waiting.values().filter(|w| w.step != Step::Content).count();
         if count > journal.room() {
-            done = journal.erase(&mut self.raw);
-        } else if count > 0 {
+            return journal.erase(&mut self.raw);
+        }
+        if count > 0 {
             let mut changes = Vec::new();
             for (&at, w) in waiting.iter().filter(|(_, w)| w.step != Step::Content) {
                 // Large content goes past the queue and may be there before the next record.
@@ -112,10 +118,10 @@ impl<R: Raw> Disk<R> {
                     before,
                 });
             }
-            done = journal.write(&mut self.raw, &changes).and_then(|()| self.raw.barrier());
+            journal.write(&mut self.raw, &changes)?;
+            self.raw.barrier()?;
         }
-        self.journal = Some(journal);
-        done
+        Ok(())
     }
 
     /// Changes found in the journal after a power cut wait again; `commit` finishes them.
