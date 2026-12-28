@@ -31,21 +31,27 @@ pub struct Info {
     pub label: String,
 }
 
+/// The records that tell where the content of a file lies.
+pub(crate) fn parts_of<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<Vec<u64>> {
+    let (_, r) = mft_io::read_mft_record_io(d, record)?;
+    if attr_io::find_attribute(&r, AttrType::AttributeList, None).is_none() {
+        return Ok(vec![record]);
+    }
+    let all = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
+    let mut parts: Vec<_> = read::parse_attribute_list(&all)?
+        .into_iter()
+        .filter(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
+        .map(|e| e.record_number)
+        .collect();
+    parts.dedup();
+    Ok(parts)
+}
+
 /// The places of the content are all told. Where some of them are lost the engine reads zeros, and gives a file that grows new
 /// blocks in their stead.
 fn is_told<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<()> {
     let (boot, r) = mft_io::read_mft_record_io(d, record)?;
-    let listed = attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some();
-    let mut parts = vec![record];
-    if listed {
-        let all = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
-        let all = read::parse_attribute_list(&all)?.into_iter();
-        parts = all
-            .filter(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
-            .map(|e| e.record_number)
-            .collect();
-        parts.dedup();
-    }
+    let parts = parts_of(d, record)?;
     let unsure = || Err(Error::io("the disk does not tell where all of the file lies"));
     // All parts together have to be as long as the first of them says, and none may be another file's.
     let (mut length, mut all) = (None, 0u64);

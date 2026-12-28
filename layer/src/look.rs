@@ -5,7 +5,7 @@ use crate::disk::{Disk, Raw};
 use crate::folder::{is_old, knows};
 use crate::index::home;
 use crate::names::from_disk;
-use crate::volume::{Id, Result, Volume, ROOT, SHORT};
+use crate::volume::{parts_of, Id, Result, Volume, ROOT, SHORT};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::error::Error;
 use fs_ntfs::{data_runs, idx_block, index_io, mft_io, read};
@@ -82,18 +82,20 @@ fn is_replaced<R: Raw>(d: &mut Disk<R>, record: u64, s: &read::Stat) -> Result<b
     Ok(tag & !CLOUD_KIND != CLOUD || s.file_attributes & AWAY != 0 || has_holes(d, record)?)
 }
 
-/// A part of the file has no place on the disk, or it is not known whether all of it has.
+/// A part of the file has no place on the disk.
 fn has_holes<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<bool> {
-    let (_, r) = mft_io::read_mft_record_io(d, record)?;
-    if attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some() {
-        return Ok(true);
+    for part in parts_of(d, record)? {
+        let (_, r) = mft_io::read_mft_record_io(d, part)?;
+        let Some(a) = attr_io::find_attribute(&r, AttrType::Data, None).filter(|a| !a.is_resident) else {
+            continue;
+        };
+        let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
+        let runs = data_runs::decode_runs(r.get(from..a.attr_offset + a.attr_length).unwrap_or_default())?;
+        if runs.iter().any(|r| r.lcn.is_none()) {
+            return Ok(true);
+        }
     }
-    let Some(a) = attr_io::find_attribute(&r, AttrType::Data, None).filter(|a| !a.is_resident) else {
-        return Ok(false);
-    };
-    let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
-    let runs = data_runs::decode_runs(r.get(from..a.attr_offset + a.attr_length).unwrap_or_default())?;
-    Ok(runs.iter().any(|r| r.lcn.is_none()))
+    Ok(false)
 }
 
 /// The names in every block of a damaged list that can still be read. The way through the list may be lost, so blocks nothing leads to

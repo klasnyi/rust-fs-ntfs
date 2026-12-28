@@ -1,7 +1,7 @@
 //! Files in many pieces, files whose record is full, disks with no room.
 
 use fs_ntfs::attr_io::{self, AttrType};
-use fs_ntfs::{fsck, index_io, mft_io, mkfs};
+use fs_ntfs::{fsck, index_io, mft_io, mkfs, write};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::volume::{Id, Volume, ROOT};
 use std::sync::{Arc, Mutex};
@@ -266,4 +266,24 @@ fn any_part_of_a_file_reads_the_same() {
         assert!(b[..n] == *want, "{} bytes from {at}", b.len());
     }
     whole(&mut v, "after that");
+}
+
+/// A large file of OneDrive that has come whole may lie in many pieces.
+#[test]
+fn a_file_of_onedrive_in_many_pieces_is_here() {
+    let (mut v, _) = volume();
+    let (id, other) = (
+        v.create(ROOT, "видео.mov", false).unwrap(),
+        v.create(ROOT, "сосед", false).unwrap(),
+    );
+    let all = in_pieces(&mut v, id, other, 0, 700);
+    v.sync().unwrap();
+    let (_, r) = mft_io::read_mft_record_io(&mut v.disk, id & RECORD).unwrap();
+    assert!(attr_io::find_attribute(&r, AttrType::AttributeList, None).is_some());
+    write::write_reparse_point_io(&mut v.disk, "/видео.mov", 0x9000_601A, &[1; 16]).unwrap();
+    let mut seen = Vec::new();
+    v.look(ROOT, |i| seen.push((i.name, i.replaced))).unwrap();
+    seen.sort();
+    assert_eq!(seen, [("видео.mov".to_string(), false), ("сосед".to_string(), false)]);
+    assert!(content(&mut v, id, all.len()) == all);
 }
