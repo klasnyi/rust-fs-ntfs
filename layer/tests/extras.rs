@@ -455,7 +455,10 @@ fn what_onedrive_keeps_in_step_is_not_a_link() {
     v.create(ROOT, "соединение", true).unwrap();
     v.create(ROOT, "без места.bin", false).unwrap();
     v.sync().unwrap();
-    write::write_sparse_file_io(&mut v.disk, "/без места.bin", &[0; 300_000]).unwrap();
+    // The beginning has come, the rest is still in the cloud.
+    let mut part = vec![0; 600_000];
+    part[..70_000].fill(7);
+    write::write_sparse_file_io(&mut v.disk, "/без места.bin", &part).unwrap();
     const CLOUD: u32 = 0x9000_601A;
     for (path, tag) in [
         ("/Документы", CLOUD),
