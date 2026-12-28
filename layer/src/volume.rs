@@ -184,8 +184,7 @@ impl<R: Raw> Volume<R> {
             if !fsck::is_dirty_io(&mut self.disk)? {
                 self.forget_journal()?;
             }
-            self.disk.map = map(&mut self.disk)?;
-            fsck::set_dirty_io(&mut self.disk)?;
+            self.attempt(|d| fsck::set_dirty_io(d))?;
             self.sync()?;
             self.marked = true;
         }

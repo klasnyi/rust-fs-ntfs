@@ -563,3 +563,48 @@ fn a_disk_that_failed_for_a_moment_is_opened_for_writing() {
     assert_eq!(why, None);
     v.create(ROOT, "a", false).unwrap();
 }
+
+/// The place of the mark, or of its copy, cannot be read just when it is to be set: nothing of it stays behind on a disk that is
+/// called closed.
+#[test]
+fn a_disk_whose_mark_could_not_be_set_is_told_of_as_it_is() {
+    let start = empty();
+    let mut d = Disk::new(start.clone(), SIZE, 512).unwrap();
+    let (boot, _) = mft_io::read_mft_record_io(&mut d, 3).unwrap();
+    let first = boot.mft_lcn * boot.cluster_size + 3 * boot.file_record_size;
+    let (copy, _) =
+        fs_ntfs::read::nonresident_contiguous_disk_range(&mut d, 1, fs_ntfs::attr_io::AttrType::Data, None).unwrap();
+    for at in [first, copy + 3 * boot.file_record_size] {
+        let r = Ram::new(start.data());
+        let mut v = r.open(true).unwrap();
+        r.0.lock().unwrap().bad = at..at + 512;
+        let refused = v.create(ROOT, "a", false).is_err();
+        r.0.lock().unwrap().bad = 0..0;
+        let closed = v.close().is_ok();
+        let dirty = fsck::is_dirty_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+        assert!(!(closed && dirty), "at {at}: it is marked, and called closed");
+        assert!(closed, "at {at}: nothing has been changed, refused: {refused}");
+    }
+}
+
+/// Opened for reading, it does not take the disk any more when it is tried for writing again.
+#[test]
+fn a_disk_that_fails_now_and_then_still_gives_its_files() {
+    let r = empty();
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut d).unwrap();
+    let map = map.runs[0].lcn.unwrap() * map.params.cluster_size;
+    let times = std::cell::Cell::new(0);
+    let (mut v, why) = Volume::open_as_it_may(|| {
+        // For writing, for reading, to find the reason, for writing again.
+        r.0.lock().unwrap().bad = if times.replace(times.get() + 1) % 3 == 0 {
+            map..map + 512
+        } else {
+            0..0
+        };
+        Ok(Disk::new(r.clone(), SIZE, 512)?)
+    })
+    .unwrap();
+    assert_eq!((times.get(), why), (4, Some(OnlyRead::Damaged)));
+    assert!(v.list(ROOT).is_ok());
+}

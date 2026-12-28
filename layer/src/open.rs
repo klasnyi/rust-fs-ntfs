@@ -144,7 +144,8 @@ impl<R: Raw> Volume<R> {
             return Err(why);
         };
         match reason(&mut disk()?)? {
-            None => Ok((Self::open(disk()?, true)?, None)),
+            // It fails now and then: the files are worth more than the reason.
+            None => Ok(Self::open(disk()?, true).map_or((volume, Some(OnlyRead::Damaged)), |v| (v, None))),
             why => Ok((volume, why)),
         }
     }
