@@ -126,7 +126,7 @@ impl<R: Raw> Volume<R> {
             self.marked = false;
             self.sync()?;
             self.forget_journal()?;
-        } else if self.disk.journal.as_ref().is_some_and(Journal::has_left) {
+        } else if self.writable && self.disk.journal.as_ref().is_some_and(Journal::has_left) {
             self.forget_journal()?;
         }
         Ok(())

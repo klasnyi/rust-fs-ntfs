@@ -374,3 +374,20 @@ fn a_log_in_pieces_is_read_too() {
     }
     assert_eq!(Volume::open_to_read(disk).unwrap().1, Some(OnlyRead::NotClosed));
 }
+
+#[test]
+fn a_disk_open_only_for_reading_is_never_written() {
+    let whole = disk(start_with_an_empty_log(), usize::MAX);
+    work_with_rests(&whole, &mut 0).unwrap();
+    let writes = usize::MAX - whole.0.lock().unwrap().1;
+    for n in (0..writes).step_by(5) {
+        let r = disk(start_with_an_empty_log(), n);
+        assert!(work_with_rests(&r, &mut 0).is_err());
+        let before = data(&r);
+        r.0.lock().unwrap().1 = usize::MAX;
+        let mut v = open(&r, false).unwrap();
+        v.close().unwrap();
+        v.close().unwrap();
+        assert!(data(&r) == before, "cut at {n}: the disk was written");
+    }
+}
