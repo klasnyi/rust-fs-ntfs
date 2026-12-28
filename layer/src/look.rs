@@ -5,7 +5,7 @@ use crate::disk::{Disk, Raw};
 use crate::folder::{is_old, knows};
 use crate::index::home;
 use crate::names::from_disk;
-use crate::volume::{parts_of, Id, Result, Volume, ROOT, SHORT};
+use crate::volume::{Id, Result, Volume, ROOT, SHORT};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::error::Error;
 use fs_ntfs::{data_runs, idx_block, index_io, mft_io, read};
@@ -80,6 +80,22 @@ fn is_replaced<R: Raw>(d: &mut Disk<R>, record: u64, s: &read::Stat) -> Result<b
         return Ok(tag & LINK != 0);
     }
     Ok(tag & !CLOUD_KIND != CLOUD || s.file_attributes & AWAY != 0 || has_holes(d, record)?)
+}
+
+/// The records that tell where the content of a file lies.
+pub(crate) fn parts_of<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<Vec<u64>> {
+    let (_, r) = mft_io::read_mft_record_io(d, record)?;
+    if attr_io::find_attribute(&r, AttrType::AttributeList, None).is_none() {
+        return Ok(vec![record]);
+    }
+    let all = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
+    let mut parts: Vec<_> = read::parse_attribute_list(&all)?
+        .into_iter()
+        .filter(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
+        .map(|e| e.record_number)
+        .collect();
+    parts.dedup();
+    Ok(parts)
 }
 
 /// A part of the file has no place on the disk.

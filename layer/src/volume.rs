@@ -3,6 +3,7 @@
 use crate::disk::{Disk, Raw};
 use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
 use crate::index::settle;
+use crate::look::parts_of;
 use crate::names::{from_disk, to_disk};
 use crate::open::map;
 pub use crate::open::OnlyRead;
@@ -29,22 +30,6 @@ pub struct Info {
     pub free: u64,
     pub block: u32,
     pub label: String,
-}
-
-/// The records that tell where the content of a file lies.
-pub(crate) fn parts_of<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<Vec<u64>> {
-    let (_, r) = mft_io::read_mft_record_io(d, record)?;
-    if attr_io::find_attribute(&r, AttrType::AttributeList, None).is_none() {
-        return Ok(vec![record]);
-    }
-    let all = read::read_attribute_value(d, record, AttrType::AttributeList, None)?;
-    let mut parts: Vec<_> = read::parse_attribute_list(&all)?
-        .into_iter()
-        .filter(|e| e.type_code == AttrType::Data as u32 && e.name.is_none())
-        .map(|e| e.record_number)
-        .collect();
-    parts.dedup();
-    Ok(parts)
 }
 
 /// The places of the content are all told. Where some of them are lost the engine reads zeros, and gives a file that grows new
