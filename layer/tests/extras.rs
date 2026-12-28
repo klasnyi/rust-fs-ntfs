@@ -2,7 +2,7 @@
 
 use fs_ntfs::error::Kind;
 use fs_ntfs::write::file_attr::{HIDDEN, READONLY};
-use fs_ntfs::{fsck, index_io, mft_io, read};
+use fs_ntfs::{fsck, index_io, mft_io, read, write};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
 use ntfs_layer::volume::{Id, Volume, ROOT};
@@ -439,4 +439,58 @@ fn names_nobody_could_open_are_refused() {
     v.create(ROOT, &"я".repeat(255), false).unwrap();
     v.write(file, 0, b"still here").unwrap();
     again(v, &r);
+}
+
+/// OneDrive marks what it keeps in step. A folder with its mark is that very folder, and a file is whole unless Windows says it is not here.
+#[test]
+fn what_onedrive_keeps_in_step_is_not_a_link() {
+    let (mut v, r) = volume();
+    let folder = v.create(ROOT, "Документы", true).unwrap();
+    let file = v.create(folder, "договор.docx", false).unwrap();
+    v.write(file, 0, &[7; 9000]).unwrap();
+    for n in ["здесь.bin", "в облаке.bin", "чужое.bin"] {
+        let id = v.create(ROOT, n, false).unwrap();
+        v.write(id, 0, &[7; 9000]).unwrap();
+    }
+    v.create(ROOT, "соединение", true).unwrap();
+    v.create(ROOT, "без места.bin", false).unwrap();
+    v.sync().unwrap();
+    write::write_sparse_file_io(&mut v.disk, "/без места.bin", &[0; 300_000]).unwrap();
+    const CLOUD: u32 = 0x9000_601A;
+    for (path, tag) in [
+        ("/Документы", CLOUD),
+        ("/здесь.bin", CLOUD),
+        ("/в облаке.bin", CLOUD),
+        ("/чужое.bin", 0x8000_0021),
+        ("/соединение", 0xA000_0003),
+        ("/без места.bin", CLOUD),
+    ] {
+        write::write_reparse_point_io(&mut v.disk, path, tag, &[1; 16]).unwrap();
+    }
+    let away = write::FileAttributesChange {
+        add: write::file_attr::OFFLINE,
+        remove: 0,
+    };
+    write::set_file_attributes_io(&mut v.disk, "/в облаке.bin", away).unwrap();
+    let mut v = again(v, &r);
+    let mut seen = Vec::new();
+    v.look(ROOT, |i| seen.push((i.name, i.replaced))).unwrap();
+    seen.sort();
+    let want = [
+        ("в облаке.bin", true),
+        ("без места.bin", true),
+        ("Документы", false),
+        ("здесь.bin", false),
+        ("соединение", true),
+        ("чужое.bin", true),
+    ];
+    let mut want = want.map(|(n, r)| (n.to_string(), r)).to_vec();
+    want.sort();
+    assert_eq!(seen, want);
+    let mut inside = Vec::new();
+    v.look(folder, |i| inside.push((i.name, i.size, i.replaced))).unwrap();
+    assert_eq!(inside, [("договор.docx".to_string(), 9000, false)]);
+    let mut all = vec![0; 9000];
+    let whole = v.find(ROOT, "здесь.bin").unwrap();
+    assert!(v.read(whole, 0, &mut all).unwrap() == 9000 && all == [7; 9000]);
 }

@@ -14,6 +14,13 @@ use std::collections::HashSet;
 /// Windows keeps something in place of the content: a link, a file packed as programs are, one
 /// that is only in the cloud.
 const REPARSE: u32 = 0x400;
+/// In the tag that tells what it is: it leads to another place.
+const LINK: u32 = 0x2000_0000;
+/// OneDrive and its like, whatever the four bits of `CLOUD_KIND` are.
+const CLOUD: u32 = 0x9000_001A;
+const CLOUD_KIND: u32 = 0xF000;
+/// The content is not on the disk, or not all of it: OFFLINE, RECALL_ON_DATA_ACCESS.
+const AWAY: u32 = 0x40_1000;
 const ENCRYPTED: u32 = 0x4000;
 
 pub struct Item {
@@ -58,6 +65,23 @@ fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
         }
     }
     Ok(names.len())
+}
+
+/// OneDrive marks whatever it keeps in step: a folder is still that very folder, and a file that is all here is read as any other.
+fn is_replaced<R: Raw>(d: &mut Disk<R>, record: u64, s: &read::Stat) -> Result<bool> {
+    if s.file_attributes & REPARSE == 0 {
+        return Ok(false);
+    }
+    let value = read::read_attribute_value(d, record, AttrType::ReparsePoint, None).unwrap_or_default();
+    let Some(tag) = value.first_chunk().map(|b| u32::from_le_bytes(*b)) else {
+        return Ok(true);
+    };
+    if s.is_dir {
+        return Ok(tag & LINK != 0);
+    }
+    let place = read::attribute_allocation_io(d, record, AttrType::Data, None)?;
+    let is_empty = s.size > 0 && place.is_none_or(|p| p.first_allocated.is_none());
+    Ok(tag & !CLOUD_KIND != CLOUD || s.file_attributes & AWAY != 0 || is_empty)
 }
 
 /// The names in every block of a damaged list that can still be read. The way through the list may be lost, so blocks nothing leads to
@@ -128,7 +152,7 @@ impl<R: Raw> Volume<R> {
             id: e.record_number | u64::from(uses) << 48,
             is_dir: s.is_dir,
             size: s.size,
-            replaced: s.file_attributes & REPARSE != 0,
+            replaced: is_replaced(&mut self.disk, e.record_number, &s)?,
             encrypted: s.file_attributes & ENCRYPTED != 0,
             streams: streams(&mut self.disk, e.record_number)?,
             created: s.created_nt,
