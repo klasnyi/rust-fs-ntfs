@@ -3,6 +3,7 @@
 use crate::disk::{Disk, Raw};
 use crate::folder::{drop_short_name, has_moved, id_of, last, show_dates};
 use crate::index::settle;
+use crate::journal::Journal;
 use crate::look::parts_of;
 use crate::names::{from_disk, to_disk};
 use crate::open::map;
@@ -124,6 +125,8 @@ impl<R: Raw> Volume<R> {
             // Whatever comes next, a new change has to mark the volume again, also if the disk fails right now.
             self.marked = false;
             self.sync()?;
+            self.forget_journal()?;
+        } else if self.disk.journal.as_ref().is_some_and(Journal::has_left) {
             self.forget_journal()?;
         }
         Ok(())

@@ -14,6 +14,7 @@
 
 use crate::disk::Raw;
 use sha2::{Digest, Sha256};
+use std::ops::Range;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -63,6 +64,29 @@ fn number<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
     b[at..at + N].try_into().expect("inside the record")
 }
 
+/// Calls `f` for every piece of the log from `from` on, with its place on the disk.
+pub fn pieces(
+    log: &[(u64, u64)],
+    from: u64,
+    len: usize,
+    mut f: impl FnMut(u64, Range<usize>) -> Result<()>,
+) -> Result<()> {
+    let (mut skip, mut done) = (from, 0);
+    for &(at, size) in log {
+        if skip >= size {
+            skip -= size;
+            continue;
+        }
+        let n = ((size - skip) as usize).min(len - done);
+        f(at + skip, done..done + n)?;
+        (skip, done) = (0, done + n);
+        if done == len {
+            return Ok(());
+        }
+    }
+    Err("past the end of the log".into())
+}
+
 impl Journal {
     /// `None` for a log too small to hold anything of use. `head`: its first pages.
     pub fn new(log: Vec<(u64, u64)>, sector: usize, head: &[u8]) -> Option<Self> {
@@ -87,27 +111,8 @@ impl Journal {
         (self.place as usize - self.sector) / (self.sector + ENTRY)
     }
 
-    /// Calls `f` for every piece of the log from `from` on, with its place on the disk.
-    fn pieces(
-        &self,
-        from: u64,
-        len: usize,
-        mut f: impl FnMut(u64, std::ops::Range<usize>) -> Result<()>,
-    ) -> Result<()> {
-        let (mut skip, mut done) = (from, 0);
-        for &(at, size) in &self.log {
-            if skip >= size {
-                skip -= size;
-                continue;
-            }
-            let n = ((size - skip) as usize).min(len - done);
-            f(at + skip, done..done + n)?;
-            (skip, done) = (0, done + n);
-            if done == len {
-                return Ok(());
-            }
-        }
-        Err("past the end of the log".into())
+    fn pieces(&self, from: u64, len: usize, f: impl FnMut(u64, Range<usize>) -> Result<()>) -> Result<()> {
+        pieces(&self.log, from, len, f)
     }
 
     fn read<R: Raw>(&self, raw: &mut R, from: u64, len: usize) -> Result<Vec<u8>> {
@@ -214,6 +219,11 @@ impl Journal {
         raw.barrier()?;
         self.empty = self.empty.map(|_| [0; 2]);
         Ok(())
+    }
+
+    /// Something of ours is still in an empty log: the disk has failed while it was thrown away.
+    pub fn has_left(&self) -> bool {
+        self.empty.is_some_and(|used| used != [0; 2])
     }
 
     /// Nobody else works in an empty log: what a power cut has left there goes. `all`: the log is empty as a whole.

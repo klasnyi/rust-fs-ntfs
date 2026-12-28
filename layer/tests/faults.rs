@@ -2,7 +2,7 @@
 //! goes on, a damaged map of used places, a log that cannot be read.
 
 use fs_ntfs::block_io::BlockIo;
-use fs_ntfs::{bitmap, fsck, mft_io, mkfs};
+use fs_ntfs::{bitmap, fsck, mft_io, mkfs, read as read_disk};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
 use ntfs_layer::volume::{Id, OnlyRead, Volume, ROOT};
@@ -623,4 +623,49 @@ fn a_read_that_fails_once_does_not_cost_the_journal() {
     assert!(v.disk.journal.is_some());
     v.create(ROOT, "c", false).unwrap();
     v.sync().unwrap();
+}
+
+/// The log of Windows on this disk: where it is and how long.
+fn log_of(r: &Ram) -> Range<usize> {
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let (at, len) =
+        read_disk::nonresident_contiguous_disk_range(&mut d, 2, fs_ntfs::attr_io::AttrType::Data, None).unwrap();
+    at as usize..(at + len) as usize
+}
+
+#[test]
+fn a_disk_that_fails_while_the_log_is_made_empty_is_not_called_closed() {
+    let (mut failed, start) = (0, empty());
+    let log = log_of(&start);
+    start.0.lock().unwrap().data[log].fill(0xFF);
+    for left in 0..40 {
+        let r = Ram::new(start.data());
+        let mut v = r.open(true).unwrap();
+        v.create(ROOT, "a", false).unwrap();
+        r.power(left, true);
+        let first = v.close();
+        r.power(usize::MAX, false);
+        failed += first.is_err() as usize;
+        if v.close().is_ok() {
+            let state = fsck::logfile_state_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+            assert_eq!(state, fs_ntfs::logfile::LogfileState::Empty, "write {left} failed");
+        }
+    }
+    assert!(failed > 3, "{failed}");
+}
+
+#[test]
+fn a_place_of_the_log_that_cannot_be_read_is_not_its_end() {
+    let r = empty();
+    let log = log_of(&r);
+    let why = || Volume::open_to_read(|| Ok(Disk::new(r.clone(), SIZE, 512)?)).unwrap().1;
+    // Windows has it open, and its last pages tell whether all it had to do is done.
+    for page in [log.start, log.start + 4096] {
+        let mut s = r.0.lock().unwrap();
+        let area = page + usize::from(u16::from_le_bytes([s.data[page + 0x18], s.data[page + 0x19]]));
+        s.data[area + 0x0E] &= !2;
+    }
+    assert_eq!(why(), None);
+    r.0.lock().unwrap().bad = log.start as u64 + 0x22000..log.start as u64 + 0x23000;
+    assert_eq!(why(), Some(OnlyRead::Damaged));
 }

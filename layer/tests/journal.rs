@@ -1,8 +1,9 @@
 //! The power goes off in the middle of the work, and the disk comes back to us.
 
+use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
-use fs_ntfs::fsck;
 use fs_ntfs::logfile::{CleanBecause, LogfileState};
+use fs_ntfs::{attr_resize, data_runs, fsck, mft_io};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
 use ntfs_layer::volume::{OnlyRead, Volume, ROOT};
@@ -337,4 +338,39 @@ fn a_disk_windows_has_open_is_only_read() {
     assert_eq!(Volume::open_to_read(disk).unwrap().1, Some(OnlyRead::NotClosed));
     r.0.lock().unwrap().0 = before;
     assert_eq!(Volume::open_to_read(disk).unwrap().1, None);
+}
+
+/// `convert` from FAT32 and a log made longer may leave it in several pieces. All that is asked of it is told all the same.
+#[test]
+fn a_log_in_pieces_is_read_too() {
+    let r = disk(start(), usize::MAX);
+    let mut v = open(&r, true).unwrap();
+    v.create(ROOT, "до", false).unwrap();
+    v.close().unwrap();
+    mft_io::update_mft_record_io(&mut v.disk, 2, |b| {
+        let a = attr_io::find_attribute(b, AttrType::Data, None).unwrap();
+        let from = usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+        let whole = data_runs::decode_runs(&b[a.attr_offset + from..a.attr_offset + a.attr_length]).unwrap()[0].clone();
+        let (mut first, mut second) = (whole.clone(), whole);
+        first.length = 40;
+        (second.starting_vcn, second.length) = (40, second.length - 40);
+        second.lcn = second.lcn.map(|l| l + 40);
+        let mut new = b[a.attr_offset..a.attr_offset + from].to_vec();
+        new.extend(data_runs::encode_runs(&[first, second]).unwrap());
+        new.resize(new.len().next_multiple_of(8), 0);
+        let len = new.len() as u32;
+        new[4..8].copy_from_slice(&len.to_le_bytes());
+        attr_resize::replace_attribute(b, a.attr_offset, &new)
+    })
+    .unwrap();
+    v.disk.commit().unwrap();
+    drop(v);
+    assert!(fsck::logfile_state_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).is_err());
+    let disk = || Ok(Disk::new(r.clone(), SIZE, 512).unwrap());
+    assert_eq!(Volume::open_to_read(disk).unwrap().1, None);
+    let at = log(&r);
+    for page in [at, at + 4096] {
+        r.0.lock().unwrap().0[page + 0x10..page + 0x14].fill(9);
+    }
+    assert_eq!(Volume::open_to_read(disk).unwrap().1, Some(OnlyRead::NotClosed));
 }

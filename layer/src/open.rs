@@ -1,14 +1,14 @@
 //! Opening a volume: what the power has left half done is finished, and a damaged disk is not written to.
 
 use crate::disk::{Disk, Map, Raw};
-use crate::journal::{Journal, HEAD};
+use crate::journal::{pieces, Journal, HEAD};
 use crate::volume::{Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::Error;
 use fs_ntfs::logfile::{CleanBecause, LogfileState};
-use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
+use fs_ntfs::{bitmap, fsck, logfile, mft_bitmap, mft_io, read};
 use std::collections::{HashMap, HashSet};
 
 /// Where the "in use" bits are now; the bits of the records move as the volume fills.
@@ -78,8 +78,8 @@ fn own_is_in_use<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
     Ok(())
 }
 
-/// Our journal inside `$LogFile`, or `None` where the log is not as Windows and we make it.
-fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
+/// Where the log of Windows lies, or `None` where it is not as Windows and we make it.
+fn log_places<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Vec<(u64, u64)>>> {
     const LOG: u64 = 2;
     let (params, record) = mft_io::read_mft_record_io(disk, LOG)?;
     let Some(data) = attr_io::find_attribute(&record, AttrType::Data, None).filter(|a| !a.is_resident) else {
@@ -95,7 +95,45 @@ fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
         Some((r.lcn?.checked_mul(params.cluster_size)?, length))
     };
     let log: Option<Vec<_>> = runs.iter().map(place).collect();
-    let Some(log) = log.filter(|l| left == 0 && l.first().is_some_and(|r| r.1 >= HEAD as u64)) else {
+    Ok(log.filter(|l| left == 0 && l.first().is_some_and(|r| r.1 >= HEAD as u64)))
+}
+
+/// What the log holds, for whoever is going to believe the lists of the disk. A log in several pieces is read too, and a place that cannot
+/// be read is not its end.
+fn log_to_read<R: Raw>(disk: &mut Disk<R>) -> Result<LogfileState> {
+    let Some(places) = log_places(disk)? else {
+        return Ok(fsck::logfile_state_io(disk)?);
+    };
+    let end: u64 = places.iter().map(|p| p.1).sum();
+    let mut read = |from: u64, len: usize| {
+        let mut b = vec![0; len];
+        pieces(&places, from, len, |at, r| disk.read_exact_at(at, &mut b[r])).map(|()| b)
+    };
+    let (mut at, mut is_empty) = (0, true);
+    while at < end && is_empty {
+        let n = (end - at).min(1 << 16);
+        is_empty = read(at, n as usize)?.iter().all(|&b| b == 0xFF);
+        at += n;
+    }
+    if is_empty {
+        return Ok(LogfileState::Empty);
+    }
+    let mut failed = None;
+    let state = logfile::state_of_nonempty(&mut |from, len| {
+        if from.checked_add(len as u64)? > end {
+            return None;
+        }
+        read(from, len).map_err(|e| failed = Some(e)).ok()
+    });
+    match failed {
+        Some(e) => Err(Error::io(e)),
+        None => Ok(state),
+    }
+}
+
+/// Our journal inside `$LogFile`.
+fn journal<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Journal>> {
+    let Some(log) = log_places(disk)? else {
         return Ok(None);
     };
     let mut head = vec![0; HEAD];
@@ -126,7 +164,12 @@ fn reason<R: Raw>(disk: &mut Disk<R>, writing: bool) -> Result<Option<OnlyRead>>
     let small = writing && (mft_io::read_boot_params_io(disk)?.cluster_size as usize) < disk.sector();
     let asleep = fsck::hibernation_io(disk);
     let sound = is_sound(disk).is_ok();
-    Ok(match (asleep, fsck::logfile_state_io(disk), fsck::is_dirty_io(disk)) {
+    let log = if writing {
+        fsck::logfile_state_io(disk)
+    } else {
+        log_to_read(disk)
+    };
+    Ok(match (asleep, log, fsck::is_dirty_io(disk)) {
         _ if small => Some(OnlyRead::SmallBlocks),
         (Ok(Some(_)), ..) => Some(OnlyRead::Asleep),
         (Ok(None), Ok(log), Ok(dirty)) if sound => {
