@@ -6,7 +6,7 @@ use crate::volume::{Result, Volume};
 use fs_ntfs::attr_io::{self, AttrType};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::data_runs::{self, DataRun};
-use fs_ntfs::error::{Error, Kind};
+use fs_ntfs::error::Error;
 use fs_ntfs::{bitmap, fsck, mft_bitmap, mft_io, read};
 use std::collections::{HashMap, HashSet};
 
@@ -117,17 +117,27 @@ fn reason<R: Raw>(disk: &mut Disk<R>) -> Result<OnlyRead> {
     Ok(match fsck::hibernation_io(disk) {
         _ if small => OnlyRead::SmallBlocks,
         Ok(Some(_)) => OnlyRead::Asleep,
-        Ok(None) if table_is_sure(disk).is_ok() && own_is_in_use(disk).is_ok() => OnlyRead::NotClosed,
+        Ok(None) if is_sound(disk).is_ok() && fsck::logfile_state_io(disk).is_ok() => OnlyRead::NotClosed,
         _ => OnlyRead::Damaged,
     })
 }
 
+/// Nothing may be written to a disk without this.
+fn is_sound<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
+    table_is_sure(disk)?;
+    own_is_in_use(disk)
+}
+
 impl<R: Raw> Volume<R> {
-    /// For writing, or, where that is refused, for reading, and why.
+    /// For writing, or, where that cannot be, for reading, and why.
     pub fn open_as_it_may(disk: impl Fn() -> Result<Disk<R>>) -> Result<(Self, Option<OnlyRead>)> {
-        match Self::open(disk()?, true) {
-            Err(e) if e.kind() == Kind::Refused => Ok((Self::open(disk()?, false)?, Some(reason(&mut disk()?)?))),
-            volume => Ok((volume?, None)),
+        let why = match Self::open(disk()?, true) {
+            Ok(volume) => return Ok((volume, None)),
+            Err(e) => e,
+        };
+        match Self::open(disk()?, false) {
+            Ok(volume) => Ok((volume, Some(reason(&mut disk()?)?))),
+            Err(_) => Err(why),
         }
     }
 
@@ -164,6 +174,8 @@ impl<R: Raw> Volume<R> {
                 disk.commit()?;
                 disk.journal = journal.take();
                 disk.map = map(&mut disk)?;
+                // A damaged disk keeps the mark, and Windows offers to check it.
+                is_sound(&mut disk)?;
                 fsck::clear_dirty_io(&mut disk)?;
                 disk.commit()?;
                 journal = disk.journal.take();
@@ -173,8 +185,7 @@ impl<R: Raw> Volume<R> {
         disk.journal = journal;
         read::read_volume_info(&mut disk)?;
         if writable {
-            table_is_sure(&mut disk)?;
-            own_is_in_use(&mut disk)?;
+            is_sound(&mut disk)?;
             fsck::prepare_rw_mount_io(&mut disk)?;
         }
         Ok(Volume {

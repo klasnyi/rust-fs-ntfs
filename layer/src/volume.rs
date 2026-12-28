@@ -125,10 +125,14 @@ impl<R: Raw> Volume<R> {
             ));
         }
         if self.marked {
+            // The mark is kept in two places, and both of them change or none.
+            if let Err(e) = self.attempt(|d| fsck::clear_dirty_io(d)) {
+                self.broken = true;
+                return Err(e);
+            }
+            self.sync()?;
             // Whatever comes next, a new change has to mark the volume again.
             self.marked = false;
-            fsck::clear_dirty_io(&mut self.disk)?;
-            self.sync()?;
             self.forget_journal()?;
         }
         Ok(())

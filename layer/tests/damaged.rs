@@ -262,6 +262,35 @@ fn it_is_told_why_a_disk_is_only_read() {
     assert_eq!(why(&ram), Some(OnlyRead::Damaged));
     ram.0.lock().unwrap()[at + place + 2] ^= 1;
     assert_eq!(why(&ram), None);
+    // Torn records: that of the map of blocks and that of the log.
+    for record in [6, 2] {
+        let last = at + (record * boot.file_record_size) as usize + 510;
+        ram.0.lock().unwrap()[last] ^= 1;
+        assert_eq!(why(&ram), Some(OnlyRead::Damaged), "record {record}");
+        ram.0.lock().unwrap()[last] ^= 1;
+    }
+    assert_eq!(why(&ram), None);
+}
+
+/// Pulled out while files were written, and damaged: what was begun is finished, but the mark stays, and Windows offers a check.
+#[test]
+fn a_damaged_disk_keeps_its_mark() {
+    let (ram, _) = disk();
+    let mut v = ram.open().unwrap();
+    v.create(ROOT, "last", false).unwrap();
+    v.sync().unwrap();
+    drop(v);
+    let boot = mft_io::read_boot_params_io(&mut ram.disk()).unwrap();
+    let at = (boot.mft_lcn * boot.cluster_size) as usize;
+    let place = pieces(
+        &mft_io::read_mft_record_io(&mut ram.disk(), 0).unwrap().1,
+        AttrType::Bitmap,
+    );
+    ram.0.lock().unwrap()[at + place + 2] ^= 1;
+    assert_eq!(why(&ram), Some(OnlyRead::Damaged));
+    assert!(fsck::is_dirty_io(&mut ram.disk()).unwrap());
+    ram.0.lock().unwrap()[at + place + 2] ^= 1;
+    assert_eq!(why(&ram), None);
 }
 
 /// Not damaged, but only read as well: Windows comes back to what it remembers of the disk. It writes «WAKE» when it has.
@@ -538,9 +567,6 @@ fn what_is_left_of_a_damaged_list_is_told() {
     assert!(whole.len() == 340 && done.is_ok());
     let mut d = ram.disk();
     let blocks = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
-    // The record of one of them has another file by now: a cut may leave its name in a block nothing leads to.
-    let old = whole[100].clone();
-    ram.spoil(old.1 & RECORD, |r| r[0x10] += 5);
     let clean = ram.0.lock().unwrap().clone();
     let mut told = Vec::new();
     for vcn in blocks.allocated_block_vcns() {
@@ -562,4 +588,46 @@ fn what_is_left_of_a_damaged_list_is_told() {
         *ram.0.lock().unwrap() = clean.clone();
     }
     assert!(told.len() > 5 && told.iter().all(|n| *n > 200), "{told:?}");
+}
+
+/// A block has names from before: of a file that has been deleted, and the first name of one that has got another.
+#[test]
+fn names_of_the_past_do_not_come_back_from_a_damaged_list() {
+    let (ram, _) = disk();
+    let long = with_files(&ram, "long", 400);
+    let name = |i: usize| format!("long: a photograph with a long name {i:04}.jpg");
+    let mut d = ram.disk();
+    let blocks = idx_block::load_for_directory_io(&mut d, long & RECORD).unwrap();
+    let place = |vcn| idx_block::vcn_to_disk_offset(&blocks, vcn, SIZE).unwrap() as usize;
+    let all = blocks.allocated_block_vcns();
+    let size = blocks.block_size as usize;
+    let before = ram.0.lock().unwrap().clone();
+    let inside = |vcn: u64, i: usize| {
+        // Past «:», which lies on the disk as another letter.
+        let wide: Vec<u8> = name(i)[5..].encode_utf16().flat_map(u16::to_le_bytes).collect();
+        before[place(vcn)..place(vcn) + size]
+            .windows(wide.len())
+            .any(|w| w == wide)
+    };
+    // A block with many of them: one goes, one gets another name, one stays.
+    let at = *all
+        .iter()
+        .max_by_key(|vcn| (0..400).filter(|i| inside(**vcn, *i)).count())
+        .unwrap();
+    let mut some = (0..400).filter(|i| inside(at, *i));
+    let [gone, other, stays] = [(); 3].map(|_| some.next().unwrap());
+    let mut v = ram.open().unwrap();
+    v.recall(&[long]).unwrap();
+    v.remove(long, &name(gone)).unwrap();
+    v.rename(long, &name(other), long, "another.jpg", false).unwrap();
+    v.close().unwrap();
+    // The old block as it was; another one cannot be read, and the whole list is not to be trusted.
+    ram.0.lock().unwrap()[place(at)..place(at) + size].copy_from_slice(&before[place(at)..place(at) + size]);
+    ram.0.lock().unwrap()[place(*all.iter().find(|vcn| **vcn != at).unwrap())] = 0;
+    let mut told = Vec::new();
+    let mut v = ram.open().unwrap();
+    assert!(v.look(long, |i| told.push(i.name)).is_err());
+    assert!(told.len() > 100, "{}", told.len());
+    let there = [gone, other, stays].map(|i| told.contains(&name(i)));
+    assert_eq!(there, [false, false, true]);
 }

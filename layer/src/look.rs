@@ -2,7 +2,7 @@
 //! and says nothing, so the app compares its list with this one before it erases a disk.
 
 use crate::disk::{Disk, Raw};
-use crate::folder::is_old;
+use crate::folder::{is_old, knows};
 use crate::index::home;
 use crate::names::from_disk;
 use crate::volume::{Id, Result, Volume, ROOT, SHORT};
@@ -61,7 +61,7 @@ fn streams<R: Raw>(d: &mut Disk<R>, record: u64) -> Result<usize> {
 }
 
 /// The names in every block of a damaged list that can still be read. The way through the list may be lost, so blocks nothing leads to
-/// any more are among them: a name of a file that is gone is not told.
+/// any more are among them: a name is told only if its file knows it.
 fn left_of<R: Raw>(d: &mut Disk<R>, folder: u64) -> Vec<read::DirEntry> {
     let mut all = Vec::new();
     let root = home(d, folder, AttrType::IndexRoot).and_then(|at| mft_io::read_mft_record_io(d, at));
@@ -77,11 +77,9 @@ fn left_of<R: Raw>(d: &mut Disk<R>, folder: u64) -> Vec<read::DirEntry> {
     }
     let mut seen = HashSet::new();
     all.retain(|e| {
-        // A record gets another number when its file is gone.
-        let same = |r: &[u8]| mft_io::record_sequence(r) == e.sequence;
         e.namespace != SHORT
             && seen.insert((e.name.clone(), e.file_record_number))
-            && mft_io::read_mft_record_io(d, e.file_record_number).is_ok_and(|(_, r)| same(&r))
+            && knows(d, e.file_record_number, e.sequence, folder, &e.name).unwrap_or(false)
     });
     let entry = |e: index_io::DirEntryRaw| read::DirEntry {
         name: e.name,

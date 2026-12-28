@@ -395,11 +395,13 @@ pub unsafe extern "C" fn disks_set_attribute_ntfs(
 ) -> c_int {
     on(volume, message, room, |v| {
         v.recall(&[item(id)])?;
-        v.set_attribute(
-            item(id),
-            text(name)?,
-            Some(std::slice::from_raw_parts(from.cast(), count)),
-        )
+        // There is no place to point to when there is nothing.
+        let value = if count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(from.cast(), count)
+        };
+        v.set_attribute(item(id), text(name)?, Some(value))
     })
 }
 

@@ -5,7 +5,7 @@ use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::{bitmap, fsck, mft_io, mkfs};
 use ntfs_layer::disk::{Disk, Raw};
 use ntfs_layer::format::format;
-use ntfs_layer::volume::{Id, Volume, ROOT};
+use ntfs_layer::volume::{Id, OnlyRead, Volume, ROOT};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -459,4 +459,55 @@ fn a_disk_that_failed_is_not_called_closed() {
         assert!(!(closed && marked), "failed at {fail}");
     }
     assert!(failures > 3, "{failures}");
+}
+
+/// The place of the mark cannot be read just when it is to go: the disk keeps it, and is not called closed the next time either.
+#[test]
+fn a_disk_whose_mark_cannot_go_is_never_called_closed() {
+    let r = empty();
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let (boot, _) = mft_io::read_mft_record_io(&mut d, 3).unwrap();
+    let first = boot.mft_lcn * boot.cluster_size + 3 * boot.file_record_size;
+    let (copy, _) =
+        fs_ntfs::read::nonresident_contiguous_disk_range(&mut d, 1, fs_ntfs::attr_io::AttrType::Data, None).unwrap();
+    for (what, at) in [("the mark", first), ("its copy", copy + 3 * boot.file_record_size)] {
+        let r = Ram::new(r.data());
+        let mut v = r.open(true).unwrap();
+        let id = v.create(ROOT, "a", false).unwrap();
+        v.write(id, 0, &[7; 3000]).unwrap();
+        v.sync().unwrap();
+        r.0.lock().unwrap().bad = at..at + 512;
+        let one = v.close().is_err();
+        r.0.lock().unwrap().bad = 0..0;
+        let dirty = || fsck::is_dirty_io(&mut Disk::new(r.clone(), SIZE, 512).unwrap()).unwrap();
+        assert_eq!(one, dirty(), "{what}");
+        assert_eq!(v.close().is_err(), one, "{what}: the second time");
+        assert_eq!(one, dirty(), "{what}: the second time");
+        drop(v);
+        let mut v = r.open(true).unwrap();
+        let id = v.find(ROOT, "a").unwrap();
+        assert!(read(&mut v, id) == [7; 3000], "{what}");
+    }
+}
+
+/// What tells that a disk is sound cannot be read: then it is not written to, but its files can be taken.
+#[test]
+fn a_disk_with_a_bad_place_is_opened_for_reading() {
+    let r = empty();
+    let mut v = r.open(true).unwrap();
+    v.create(ROOT, "photo", false).unwrap();
+    v.close().unwrap();
+    drop(v);
+    let mut d = Disk::new(r.clone(), SIZE, 512).unwrap();
+    let map = fs_ntfs::bitmap::locate_bitmap_io(&mut d).unwrap();
+    let map = map.runs[0].lcn.unwrap() * map.params.cluster_size;
+    let (copy, _) =
+        fs_ntfs::read::nonresident_contiguous_disk_range(&mut d, 1, fs_ntfs::attr_io::AttrType::Data, None).unwrap();
+    for (what, at) in [("the map of blocks", map), ("the copy of the table", copy)] {
+        r.0.lock().unwrap().bad = at..at + 512;
+        let (mut v, why) =
+            Volume::open_as_it_may(|| Ok(Disk::new(r.clone(), SIZE, 512)?)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(why, Some(OnlyRead::Damaged), "{what}");
+        assert_eq!(v.list(ROOT).unwrap().len(), 1, "{what}");
+    }
 }
