@@ -213,17 +213,23 @@ impl List {
 
     /// These blocks of the list are free for new names.
     fn release<R: Raw>(&self, d: &mut Disk<R>, left: &[u64]) -> Result<()> {
+        self.mark(d, left, |byte, bit| byte & !bit)
+    }
+
+    /// The bits of these blocks in the map of the list.
+    fn mark<R: Raw>(&self, d: &mut Disk<R>, blocks: &[u64], change: fn(u8, u8) -> u8) -> Result<()> {
         let (cluster, block) = (self.blocks.params.cluster_size, self.blocks.block_size);
         let unit = if cluster > block { 512 } else { cluster };
         let at = home(d, self.folder, AttrType::Bitmap)?;
         let (_, r) = mft_io::read_mft_record_io(d, at)?;
         let map = part(&r, AttrType::Bitmap)?;
         let runs = runs_of(&r, &map)?;
-        for bit in left.iter().map(|vcn| vcn * unit / block) {
-            let keep = !(1 << (bit % 8));
+        for bit in blocks.iter().map(|vcn| vcn * unit / block) {
+            let own = 1 << (bit % 8);
             if let Some(start) = attr_io::resident_value_start(&map) {
                 mft_io::update_mft_record_io(d, at, |r| {
-                    r[start + (bit / 8) as usize] &= keep;
+                    let byte = &mut r[start + (bit / 8) as usize];
+                    *byte = change(*byte, own);
                     Ok(())
                 })?;
                 continue;
@@ -234,7 +240,7 @@ impl List {
                     let there = run.lcn.ok_or_else(|| Error::io("a hole in the map of a list"))? * cluster + skip;
                     let mut byte = [0];
                     d.read_exact_at(there, &mut byte)?;
-                    d.write_all_at(there, &[byte[0] & keep])?;
+                    d.write_all_at(there, &[change(byte[0], own)])?;
                     break;
                 }
                 skip -= run.length * cluster;
@@ -255,7 +261,40 @@ impl List {
             }
             before = part;
         }
-        Ok(false)
+        match at {
+            None => match self.deepen(d)? {
+                Some(vcn) => self.mend(d, (Some(vcn), i), away),
+                None => Ok(false),
+            },
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// The root has room for few names, and none of those around may be short enough: what is in it goes into a free block of
+    /// the list, and the root leads there. The block, or `None`: there is none.
+    /// shortcut: the list does not grow for that, which matters only if names go from a list without a free block.
+    fn deepen<R: Raw>(&self, d: &mut Disk<R>) -> Result<Option<u64>> {
+        let (cluster, block) = (self.blocks.params.cluster_size, self.blocks.block_size);
+        let unit = if cluster > block { 512 } else { cluster };
+        let taken = idx_block::load_for_directory_io(d, self.folder)?.allocated_block_vcns();
+        let last = taken.last().copied().unwrap_or(0);
+        let mut free = (0..last * unit / block)
+            .map(|n| n * block / unit)
+            .filter(|vcn| !taken.contains(vcn));
+        let (root, _) = self.node(d, None)?;
+        let sectors = (block as usize / d.sector()).max(1);
+        // Such a block has had names before, so its head is in order; another one is left alone.
+        let Some(vcn) = free.find(|vcn| self.node(d, Some(*vcn)).is_ok_and(|(_, room)| size_of(&root.0) <= room))
+        else {
+            return Ok(None);
+        };
+        if root.0.is_empty() || !d.journal_takes(2 * sectors + 16) {
+            return Ok(None);
+        }
+        self.put(d, Some(vcn), &root)?;
+        self.put(d, None, &(Vec::new(), Some(vcn)))?;
+        self.mark(d, &[vcn], |byte, bit| byte | bit)?;
+        Ok(Some(vcn))
     }
 }
 

@@ -78,7 +78,9 @@ fn no_block_of_a_list_is_left_empty() {
     // SEED and RUNS: other folders, or more of them.
     let number = |name, or: u64| std::env::var(name).map_or(or, |n| n.parse().unwrap());
     let (first, runs) = (number("SEED", 1), number("RUNS", 60));
-    for (seed, cluster) in (first..first + runs).map(|n| (n, if n % 5 == 0 { 65_536 } else { 4096 })) {
+    // In 498 every name around is too long for the root when the one in it goes.
+    let seeds = (first..first + runs).chain([498]);
+    for (seed, cluster) in seeds.map(|n| (n, if n % 5 == 0 { 65_536 } else { 4096 })) {
         let (mut v, mut dice) = (volume(cluster), Dice(seed));
         let other = v.create(ROOT, "другая", true).unwrap();
         // A long name of its own and a mark leave the folder little room for its list.
