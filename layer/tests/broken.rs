@@ -542,3 +542,87 @@ fn a_damaged_disk_costs_nobody_another_file() {
     wrong.iter().for_each(|w| println!("{}", w.2));
     assert!(wrong.is_empty(), "{} of {runs}", wrong.len());
 }
+
+/// Whatever is damaged, the volume gets another size with every file that could be read, or is left as it was.
+#[test]
+fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
+    let whole = std::env::var("BROKEN").map_or_else(|_| ours(), |f| std::fs::read(f).unwrap());
+    let p = places(&Ram::new(Arc::new(whole.clone())));
+    let (first, runs) = (number("SEED", 1), number("RUNS", 1000));
+    let (next, wrong, total) = (AtomicU64::new(first), Mutex::new(Vec::new()), Mutex::new([0usize; 3]));
+    let files = |ram: &Ram| {
+        let mut seen = Content::new();
+        ram.0.lock().unwrap().reads = 0;
+        let mut v = Volume::open(ram.disk(), false).map_err(|e| e.to_string())?;
+        walk(&mut v, Some(&mut seen), &mut Vec::new());
+        Ok::<_, String>(seen)
+    };
+    let run = |seed: u64| {
+        let (mut dice, mut data) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), whole.clone());
+        // Every fifth one is not damaged at all.
+        let what = if seed.is_multiple_of(5) {
+            Vec::new()
+        } else {
+            damage(&mut data, &p, &mut dice)
+        };
+        let (old, larger) = (data.len() as u64, seed.is_multiple_of(2));
+        if larger {
+            data.resize(data.len() * 3, 0);
+        }
+        let ram = Ram::new(Arc::new(data));
+        let all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<String> {
+            let was = files(&ram).ok()?;
+            let mut v = Volume::open(ram.disk(), true).ok()?;
+            let least = v.room().map(|r| r.least);
+            let size = if larger {
+                old * (1 + dice.next() % 2) + (dice.next() % old) / 4096 * 4096
+            } else {
+                least.unwrap_or(old / 2)
+            };
+            let done = v.resize(size, &mut |_, _| true);
+            let closed = v.close();
+            let mut t = total.lock().unwrap();
+            t[0] += 1;
+            t[usize::from(done.is_ok() && closed.is_ok()) + 1] += 1;
+            drop(t);
+            let now = match files(&ram) {
+                Ok(now) => now,
+                Err(e) => return Some(format!("it does not open any more: {e}")),
+            };
+            let lost = was.iter().find(|(k, c)| now.get(k) != Some(c));
+            lost.map(|((f, n), _)| format!("the file '{n}' in {} is another one, {done:?}", f & RECORD))
+        }));
+        let bad = match all {
+            Err(why) => Some(format!(
+                "PANIC: {:?}",
+                why.downcast_ref::<String>()
+                    .cloned()
+                    .or(why.downcast_ref::<&str>().map(|s| s.to_string()))
+            )),
+            Ok(bad) => bad,
+        };
+        if what.is_empty() && total.lock().unwrap()[2] == 0 {
+            return wrong.lock().unwrap().push(format!("{seed}: a whole disk is refused"));
+        }
+        if let Some(bad) = bad {
+            let what: Vec<_> = what.iter().map(|w| &w.1).collect();
+            wrong.lock().unwrap().push(format!("{seed}: {bad} after {what:?}"));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..number("THREADS", 6) {
+            s.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + runs {
+                    return;
+                }
+                run(seed);
+            });
+        }
+    });
+    let (wrong, t) = (wrong.into_inner().unwrap(), total.into_inner().unwrap());
+    println!("disks {}, refused {}, done {}", t[0], t[1], t[2]);
+    wrong.iter().for_each(|w| println!("{w}"));
+    assert!(wrong.is_empty(), "{} of {runs}", wrong.len());
+    assert!(t[2] * 3 > t[0], "most are refused, that proves little");
+}

@@ -101,11 +101,12 @@ fn u32_at(r: &[u8], at: usize) -> usize {
 }
 
 fn end(runs: &[DataRun]) -> u64 {
-    runs.iter().filter_map(|r| Some(r.lcn? + r.length)).max().unwrap_or(0)
+    let ends = runs.iter().filter_map(|r| Some(r.lcn?.saturating_add(r.length)));
+    ends.max().unwrap_or(0)
 }
 
 fn length(runs: &[DataRun]) -> u64 {
-    runs.iter().map(|r| r.length).sum()
+    runs.iter().fold(0, |n, r| n.saturating_add(r.length))
 }
 
 /// The places that hold the first `count` clusters of it.
@@ -196,6 +197,8 @@ fn parts_in(number: u64, r: &[u8], cluster: u64) -> Result<Vec<Part>> {
     let mut out = Vec::new();
     for (nth, a) in attr_io::iter_attributes(r).enumerate().filter(|(_, a)| !a.is_resident) {
         let head = usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
+        let list = r.get(a.attr_offset + head..a.attr_offset + a.attr_length);
+        let list = list.ok_or_else(|| Error::io(format!("the record {number} is damaged")))?;
         out.push(Part {
             record: number,
             nth,
@@ -203,8 +206,8 @@ fn parts_in(number: u64, r: &[u8], cluster: u64) -> Result<Vec<Part>> {
             file: if is_more { owner } else { number },
             is_more,
             whole: number == TABLE && cluster < r.len() as u64,
-            runs: data_runs::decode_runs(&r[a.attr_offset + head..a.attr_offset + a.attr_length])?,
-            room: a.attr_length - head + spare,
+            runs: data_runs::decode_runs(list)?,
+            room: list.len() + spare,
         });
     }
     Ok(out)
@@ -716,34 +719,47 @@ impl<R: Raw> Volume<R> {
         }
     }
 
-    /// Finishes what a power cut has left half done: the first sector is what counts.
+    /// Finishes what a power cut has left half done: the first sector is what counts. On a damaged disk there is nothing to finish.
     pub(crate) fn settle(&mut self) -> Result<()> {
-        let boot = mft_io::read_boot_params_io(&mut self.disk)?;
-        let all = clusters(&boot, boot.total_sectors);
-        let (_, r) = mft_io::read_mft_record_io(&mut self.disk, BAD)?;
-        let bad = parts_in(BAD, &r, boot.cluster_size)?
-            .iter()
-            .map(|p| length(&p.runs))
-            .max();
-        if bad.is_some_and(|n| n > all) {
+        if let Some(all) = self.map_too_long() {
             self.change(|d| fit_map(d, all, &[]))?;
             self.sync()?;
         }
-        let (_, r) = mft_io::read_mft_record_io(&mut self.disk, COPY)?;
-        let Some((old, to, count)) = parts_in(COPY, &r, boot.cluster_size)?
-            .first()
-            .and_then(|p| Some((boot.mft_mirror_lcn, p.runs.first()?.lcn?, length(&p.runs))))
-        else {
-            return Ok(());
-        };
-        if old != to {
-            let mut both = [old, to].map(|at| (at * boot.cluster_size, vec![0; (count * boot.cluster_size) as usize]));
-            both.iter_mut()
-                .try_for_each(|(at, b)| self.disk.read_exact_at(*at, b))?;
-            if both[0].1 == both[1].1 {
-                self.lead_to_copy(old, to, count)?;
-            }
+        if let Some((old, to, count)) = self.other_copy() {
+            self.lead_to_copy(old, to, count)?;
         }
         Ok(())
+    }
+
+    /// The map and the list of bad places both tell of the same longer volume. Gives the clusters there really are.
+    fn map_too_long(&mut self) -> Option<u64> {
+        let d = &mut self.disk;
+        let boot = mft_io::read_boot_params_io(d).ok()?;
+        let all = clusters(&boot, boot.total_sectors);
+        let bad = parts_in(BAD, &mft_io::read_mft_record_io(d, BAD).ok()?.1, boot.cluster_size).ok()?;
+        let longer = bad.iter().map(|p| length(&p.runs)).max()?;
+        let bits = bitmap::locate_bitmap_io(d).ok()?.total_bits;
+        (longer > all && bits.div_ceil(64) == longer.div_ceil(64)).then_some(all)
+    }
+
+    /// The first sector still leads to the old copy of the table, and there is the same in the new place: the old one, the new one, how
+    /// long they are.
+    fn other_copy(&mut self) -> Option<(u64, u64, u64)> {
+        let d = &mut self.disk;
+        let boot = mft_io::read_boot_params_io(d).ok()?;
+        let parts = parts_in(COPY, &mft_io::read_mft_record_io(d, COPY).ok()?.1, boot.cluster_size).ok()?;
+        let [run] = parts.first()?.runs[..] else {
+            return None;
+        };
+        let (old, to, count) = (boot.mft_mirror_lcn, run.lcn?, run.length);
+        let bytes = count.checked_mul(boot.cluster_size).filter(|&n| n <= MB)?;
+        if old == to {
+            return None;
+        }
+        let mut both = [vec![0; bytes as usize], vec![0; bytes as usize]];
+        for (at, b) in [old, to].iter().zip(&mut both) {
+            d.read_exact_at(at.checked_mul(boot.cluster_size)?, b).ok()?;
+        }
+        (both[0] == both[1]).then_some((old, to, count))
     }
 }
