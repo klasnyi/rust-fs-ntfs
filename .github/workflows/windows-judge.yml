@@ -74,3 +74,31 @@ jobs:
         with:
           name: engine
       - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }} ${{ matrix.sector }}
+  resize:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what:
+          - sizes
+          - sizes ours
+          - sizes gpt unit=16K
+          - sizes unit=64K
+          - full
+          - full ours
+          - cuts
+          - cuts ours
+          - moving
+          - moving ours from=2
+          - moving from=3
+          - snapshots
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: judge
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+      - run: python -u judge/resize.py stand.exe ${{ matrix.what }}

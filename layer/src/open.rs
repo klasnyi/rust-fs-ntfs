@@ -263,7 +263,7 @@ impl<R: Raw> Volume<R> {
             }
             fsck::prepare_rw_mount_io(&mut disk)?;
         }
-        Ok(Volume {
+        let mut volume = Volume {
             disk,
             writable,
             marked: false,
@@ -271,6 +271,10 @@ impl<R: Raw> Volume<R> {
             free: None,
             items: HashMap::new(),
             whole: HashSet::new(),
-        })
+        };
+        if writable {
+            volume.settle()?;
+        }
+        Ok(volume)
     }
 }

@@ -22,6 +22,7 @@
 use crate::journal::Journal;
 use fs_ntfs::block_io::BlockIo;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hasher};
 
 mod commit;
 
@@ -118,6 +119,10 @@ pub struct Disk<R> {
     pub taken: i64,
     /// Content went past the queue and no barrier followed it yet.
     unordered: bool,
+    /// Copies nothing leads to yet: where, how long, and a check of what has to be there.
+    copies: Vec<(u64, usize, u64)>,
+    /// How many of them there were before the operation that is going on.
+    copies_before: usize,
     cache: HashMap<u64, Vec<u8>>,
 }
 
@@ -139,6 +144,8 @@ impl<R: Raw> Disk<R> {
             searched: [0; 3],
             taken: 0,
             unordered: false,
+            copies: Vec::new(),
+            copies_before: 0,
             cache: HashMap::new(),
         })
     }
@@ -198,6 +205,7 @@ impl<R: Raw> Disk<R> {
     /// An operation starts: until `keep` or `undo` only content goes to the disk.
     pub fn begin(&mut self) {
         self.before = Some(HashMap::new());
+        self.copies_before = self.copies.len();
         self.commit_first = false;
     }
 
@@ -208,6 +216,7 @@ impl<R: Raw> Disk<R> {
     pub fn undo(&mut self) {
         // What the operation has taken is free again.
         self.searched[2] = 0;
+        self.copies.truncate(self.copies_before);
         for (at, w) in self.before.take().into_iter().flatten() {
             self.wait(at, w);
         }
@@ -356,6 +365,42 @@ impl<R: Raw> Disk<R> {
         Ok(())
     }
 
+    /// Content of a file goes to a place free until now. Before anything leads there, it is read from the disk and compared.
+    pub fn copy(&mut self, from: u64, to: u64, length: u64) -> Result<(), String> {
+        self.check(to, length as usize)?;
+        let mut b = vec![0; length.min(WRITE_LIMIT as u64) as usize];
+        let mut done = 0;
+        while done < length {
+            let n = (length - done).min(b.len() as u64) as usize;
+            self.read_exact_at(from + done, &mut b[..n])?;
+            self.write_content(to + done, &b[..n])?;
+            self.copies.push((to + done, n, sum(&b[..n])));
+            done += n as u64;
+        }
+        Ok(())
+    }
+
+    /// The first sector of the volume and its copy at the end. They go past the queue and the journal, which never tells of them:
+    /// nothing may wait. The copy first, so that one of them is always whole.
+    pub fn change_first(&mut self, change: impl Fn(&mut [u8])) -> Result<(), String> {
+        if !self.waiting.is_empty() {
+            return Err("something waits".into());
+        }
+        let mut b = vec![0; self.sector];
+        self.raw.read(0, &mut b)?;
+        change(&mut b);
+        let total = u64::from_le_bytes(b[0x28..0x30].try_into().expect("8 bytes"));
+        let copy = total.checked_mul(self.sector as u64).ok_or("the size is damaged")?;
+        self.check(copy, self.sector)?;
+        self.raw.barrier()?;
+        for at in [copy, 0] {
+            self.raw.write(at, &b)?;
+            self.raw.barrier()?;
+        }
+        self.forget();
+        Ok(())
+    }
+
     /// One long operation must not fill the memory with content.
     fn spill_content(&mut self) -> Result<(), String> {
         let all: Vec<(u64, Vec<u8>)> = self
@@ -380,6 +425,12 @@ impl<R: Raw> Disk<R> {
             self.write_content(run.0, &run.1)
         }
     }
+}
+
+fn sum(b: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(b);
+    h.finish()
 }
 
 impl<R: Raw> BlockIo for Disk<R> {

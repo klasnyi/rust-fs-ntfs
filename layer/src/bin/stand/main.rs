@@ -67,6 +67,8 @@ struct Image {
     log: Option<BufWriter<File>>,
     device: bool,
     writes: u64,
+    /// After so many of them the power goes off.
+    power: u64,
     bytes: u64,
     barriers: u64,
 }
@@ -101,6 +103,7 @@ impl Image {
                 log: None,
                 device: device.is_some(),
                 writes: 0,
+                power: u64::MAX,
                 bytes: 0,
                 barriers: 0,
             },
@@ -128,6 +131,14 @@ impl Raw for Image {
     fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
         if offset % self.sector != 0 || buf.len() as u64 % self.sector != 0 {
             return Err(format!("{} bytes at {offset} are not whole sectors", buf.len()));
+        }
+        if self.writes >= self.power {
+            // Of the last write only the first sector gets there.
+            self.file
+                .write_all_at(&buf[..512], self.offset + offset)
+                .map_err(err("write"))?;
+            println!("the power is off after {} writes", self.writes);
+            std::process::exit(9);
         }
         self.note(b'W', offset, buf)?;
         self.writes += 1;
@@ -377,6 +388,13 @@ fn run(
     Ok((refused > 0) as i32)
 }
 
+fn volume_in(image: &str, offset: &str, part: &str, power: u64) -> Res<Volume<Image>> {
+    let (mut raw, size) = Image::open(image, offset.parse().unwrap(), true, Some(part.parse().unwrap()))?;
+    (raw.device, raw.power) = (false, power);
+    let sector = raw.sector as u32;
+    Volume::open(Disk::new(raw, size, sector)?, true).map_err(|e| format!("not opened: {e}"))
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -424,6 +442,24 @@ fn main() {
                     Ok(0)
                 },
             )
+        }
+        // `part`: the length of the partition, `size`: the one the volume has to get.
+        ["room", image, offset, part] => volume_in(image, offset, part, u64::MAX).and_then(|mut v| {
+            let r = v.room().map_err(|e| e.to_string())?;
+            println!("least {} now {} wall {:?}", r.least, r.now, r.wall);
+            v.close().map(|()| 0).map_err(|e| e.to_string())
+        }),
+        ["resize", image, offset, part, size, ..] => {
+            let power = opt("--power", 1).map_or(u64::MAX, |s| s.parse().unwrap());
+            volume_in(image, offset, part, power).and_then(|mut v| {
+                let t = Instant::now();
+                let done = v.resize(size.parse().unwrap(), &mut |_, _| true);
+                v.close().map_err(|e| format!("not closed: {e}"))?;
+                let moved = done.map_err(|e| e.to_string())?.moved >> 20;
+                let (time, writes) = (t.elapsed().as_secs_f64(), v.disk.raw.writes);
+                println!("{moved} MB moved, {writes} writes, {time:.1} s");
+                Ok(0)
+            })
         }
         ["states", image, offset, log, script, ..] => {
             let save = opt("--save", 1).map(|d| (d, opt("--save", 2).unwrap().parse().unwrap()));

@@ -1,6 +1,6 @@
 //! What waits goes to the disk: the journal and the steps, as `disk` tells.
 
-use super::{Disk, Raw, Step, Waiting, ORDER, WRITE_LIMIT};
+use super::{sum, Disk, Raw, Step, Waiting, ORDER, WRITE_LIMIT};
 use crate::journal::{check, Change, Journal, ANY};
 use fs_ntfs::block_io::BlockIo;
 use std::collections::BTreeMap;
@@ -139,6 +139,21 @@ impl<R: Raw> Disk<R> {
         }
     }
 
+    /// A disk may say it has written what it has not.
+    fn see_copies(&mut self) -> Result<(), String> {
+        let mut b = Vec::new();
+        for &(at, n, right) in &self.copies {
+            b.resize(n, 0);
+            self.raw.read(at, &mut b)?;
+            if sum(&b) != right {
+                return Err(format!("the disk does not keep what was written at {at}"));
+            }
+        }
+        self.copies.clear();
+        self.copies_before = 0;
+        Ok(())
+    }
+
     fn write_out(&mut self, waiting: &mut BTreeMap<u64, Waiting>) -> Result<(), String> {
         self.sort_out(waiting)?;
         let waiting = &*waiting;
@@ -172,6 +187,9 @@ impl<R: Raw> Disk<R> {
             if wrote || (step == Step::Content && self.unordered) {
                 self.raw.barrier()?;
                 self.unordered = false;
+            }
+            if step == Step::Content {
+                self.see_copies()?;
             }
         }
         Ok(())
