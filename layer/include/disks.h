@@ -15,8 +15,8 @@ int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, 
 /// all the same, and `only_read` says why: 1 Windows or this app has not closed it, 2 Windows sleeps and will come back to it,
 /// 3 it is damaged, or what would tell of that cannot be read, 4 its blocks are smaller than its sectors; otherwise it is 0.
 /// Opened only for reading, `only_read` says why some files may not be seen: 1, 2 or 3.
-/// `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
-int disks_open_ntfs(int fd, uint64_t size, uint32_t sector, bool writable, void **volume, int *only_read, char *message, size_t room);
+/// `at` is as for `disks_format_ntfs`. `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
+int disks_open_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, bool writable, void **volume, int *only_read, char *message, size_t room);
 
 /// Everything is on the disk, and the disk is marked as closed until something is changed again: it may be taken out now.
 int disks_rest_ntfs(void *volume, char *message, size_t room);
@@ -65,6 +65,16 @@ int disks_remove_ntfs(void *volume, uint64_t folder, const char *name, char *mes
 /// new one is in its place.
 int disks_move_ntfs(void *volume, uint64_t folder, const char *name, uint64_t to, const char *new_name, bool replace,
                     char *message, size_t room);
+/// How long the partition of the volume has to be at least, and how long the volume thinks it is; a partition may be longer. `wall`: what
+/// does not let it be smaller, 1 the files, 2 what Windows keeps for the disk itself, 3 its earlier states of files. EPERM: the disk is not
+/// one to be changed so, and `message` says why.
+int disks_room_ntfs(void *volume, uint64_t *least, uint64_t *now, int *wall, char *message, size_t room);
+
+/// The volume gets the size of a partition of `size` bytes; the disk has been opened with a partition at least as long, now and then.
+/// The files stay. `told` hears how many bytes of how many have moved, and stops the work with `false`: ECANCELED. ENOSPC: the files do
+/// not fit. After any error the volume is as long as it was or as it should be, and every file is whole.
+int disks_resize_ntfs(void *volume, uint64_t size, void *context, bool (*told)(void *context, uint64_t done, uint64_t all),
+                      char *message, size_t room);
 int disks_free_ntfs(void *volume, uint64_t *free, char *message, size_t room);
 
 /// Everything changed so far is on the disk after this.

@@ -1,10 +1,11 @@
 """Windows makes a disk and fills it, the layer gives its volume another size, Windows judges: every file by its content, chkdsk, the size.
-python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N]
+python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N] [at=MB] [touch]
 `ours`: the volume is formatted by the layer; `cuts`: the power goes at each of the last writes, `moving`: at some while files move."""
 import hashlib, os, re, shutil, struct, subprocess as sp, sys, time, zlib
 
 STAND, WHAT, MORE = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3:]
 UNIT = next((m[5:] for m in MORE if m.startswith('unit=')), '4096')
+AT = next((int(m[3:]) for m in MORE if m.startswith('at=')), 0)
 FROM = next((int(m[5:]) for m in MORE if m.startswith('from=')), 1)
 GPT, OURS = 'gpt' in MORE, 'ours' in MORE
 IMAGE, MB = os.path.abspath('resize.vhd'), 1 << 20
@@ -200,7 +201,13 @@ def snapshots():
     for i in range(601, 1000, 2):
         with open(f'T:\\a\\{i}.bin', 'r+b') as f: f.write(os.urandom(480_000))
     assert old() == kept; was = sums(); detach()
-    n = least(); resize(n, was); attach(); now = old(); print('    earlier states of files:', 'the same' if now == kept else now); detach()
+    if 'touch' in MORE:  # nothing but a small file written by the layer
+        with open('a.txt', 'w') as f: f.write('a')
+        with open('s.txt', 'w') as f: f.write('put\ta.txt\t/new.txt')
+        r = run(STAND, 'run', IMAGE, str(place()[0]), 's.txt', '--sync', 'none', '--device', str(place()[1])); print('    a small file →', r.returncode, (r.stdout + r.stderr).strip())
+    else:
+        n = AT or least(); resize(n, was)
+    attach(); now = old(); print('    earlier states of files:', 'the same' if now == kept else now); detach()
     return bad + (now != kept)
 
 

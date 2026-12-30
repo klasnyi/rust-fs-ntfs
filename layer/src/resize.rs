@@ -669,9 +669,20 @@ impl<R: Raw> Volume<R> {
                 .first()
                 .map_or(0, |p| p.nth);
             mft_io::update_mft_record_io(d, COPY, |r| put(r, nth, &[run], None))?;
+            // From the table itself: the engine keeps the copy up to date where the record leads, and that is the new place by now.
+            let boot = mft_io::read_boot_params_io(d)?;
             let mut b = vec![0; (count * cluster) as usize];
             d.read_exact_at(old * cluster, &mut b)?;
-            Ok(d.write_all_at(to * cluster, &b)?)
+            for (number, r) in
+                (0..mft_io::mirror_records_bound(&boot)).zip(b.chunks_exact_mut(boot.file_record_size as usize))
+            {
+                let at = mft_io::mft_record_offset_io(d, &boot, number)?;
+                d.read_exact_at(at, r)?;
+            }
+            for at in [old, to] {
+                d.write_all_at(at * cluster, &b)?;
+            }
+            Ok(())
         })?;
         self.sync()?;
         self.lead_to_copy(old, to, count)
@@ -738,12 +749,13 @@ impl<R: Raw> Volume<R> {
         let all = clusters(&boot, boot.total_sectors);
         let bad = parts_in(BAD, &mft_io::read_mft_record_io(d, BAD).ok()?.1, boot.cluster_size).ok()?;
         let longer = bad.iter().map(|p| length(&p.runs)).max()?;
-        let bits = bitmap::locate_bitmap_io(d).ok()?.total_bits;
-        (longer > all && bits.div_ceil(64) == longer.div_ceil(64)).then_some(all)
+        // The engine counts no more of it than the first sector tells of.
+        let map = mft_io::read_mft_record_io(d, MAP).ok()?.1;
+        let bytes = attr_io::find_attribute(&map, AttrType::Data, None)?.non_resident_value_length?;
+        (longer > all && bytes == map_bytes(longer)).then_some(all)
     }
 
-    /// The first sector still leads to the old copy of the table, and there is the same in the new place: the old one, the new one, how
-    /// long they are.
+    /// The first sector still leads to the old copy of the table, and the new one is right: the old place, the new one, how long they are.
     fn other_copy(&mut self) -> Option<(u64, u64, u64)> {
         let d = &mut self.disk;
         let boot = mft_io::read_boot_params_io(d).ok()?;
@@ -756,10 +768,24 @@ impl<R: Raw> Volume<R> {
         if old == to {
             return None;
         }
-        let mut both = [vec![0; bytes as usize], vec![0; bytes as usize]];
-        for (at, b) in [old, to].iter().zip(&mut both) {
-            d.read_exact_at(at.checked_mul(boot.cluster_size)?, b).ok()?;
+        let size = boot.file_record_size as usize;
+        let [mut before, mut now] = [vec![0; bytes as usize], vec![0; bytes as usize]];
+        d.read_exact_at(old.checked_mul(boot.cluster_size)?, &mut before).ok()?;
+        d.read_exact_at(to.checked_mul(boot.cluster_size)?, &mut now).ok()?;
+        for (n, (before, now)) in before
+            .chunks_exact(size)
+            .zip(now.chunks_exact(size))
+            .take(4)
+            .enumerate()
+        {
+            let mut right = vec![0; size];
+            let at = mft_io::mft_record_offset_io(d, &boot, n as u64).ok()?;
+            d.read_exact_at(at, &mut right).ok()?;
+            // The old place is given back: nothing but these very records may be there.
+            if now != right || !before.starts_with(b"FILE") || u32_at(before, 0x2C) != n {
+                return None;
+            }
         }
-        (both[0] == both[1]).then_some((old, to, count))
+        Some((old, to, count))
     }
 }

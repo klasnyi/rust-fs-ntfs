@@ -94,6 +94,8 @@ jobs:
           - moving ours from=2
           - moving from=3
           - snapshots
+          - snapshots at=1200
+          - snapshots touch
     steps:
       - uses: actions/checkout@v4
         with:

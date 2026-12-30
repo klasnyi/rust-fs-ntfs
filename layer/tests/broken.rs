@@ -550,6 +550,11 @@ fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
     let p = places(&Ram::new(Arc::new(whole.clone())));
     let (first, runs) = (number("SEED", 1), number("RUNS", 1000));
     let (next, wrong, total) = (AtomicU64::new(first), Mutex::new(Vec::new()), Mutex::new([0usize; 3]));
+    let known: Known = {
+        let mut v = Volume::open(Ram::new(Arc::new(whole.clone())).disk(), false).unwrap();
+        let names = walk(&mut v, None, &mut Vec::new()).into_iter();
+        names.map(|((f, n), (i, _))| ((f & RECORD, n), i & RECORD)).collect()
+    };
     let files = |ram: &Ram| {
         let mut seen = Content::new();
         ram.0.lock().unwrap().reads = 0;
@@ -565,6 +570,7 @@ fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
         } else {
             damage(&mut data, &p, &mut dice)
         };
+        let bad: HashSet<u64> = what.iter().filter_map(|w| w.0).collect();
         let (old, larger) = (data.len() as u64, seed.is_multiple_of(2));
         if larger {
             data.resize(data.len() * 3, 0);
@@ -589,7 +595,9 @@ fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
                 Ok(now) => now,
                 Err(e) => return Some(format!("it does not open any more: {e}")),
             };
-            let lost = was.iter().find(|(k, c)| now.get(k) != Some(c));
+            // A file whose own record is damaged may be read from a place of the disk itself, and what is there changes.
+            let own = |k: &(u64, String)| known.get(k).is_some_and(|n| !bad.contains(n));
+            let lost = was.iter().find(|(k, c)| own(k) && now.get(k) != Some(c));
             lost.map(|((f, n), _)| format!("the file '{n}' in {} is another one, {done:?}", f & RECORD))
         }));
         let bad = match all {

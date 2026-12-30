@@ -329,52 +329,62 @@ fn cut(start: &[u8], size: u64, was: &BTreeMap<String, Vec<u8>>, old: u64) {
     let r = Ram::new(start.to_vec());
     r.resize(size).unwrap();
     let log = r.log();
-    let (mut disk, mut tried) = (start.to_vec(), 0);
     let step = (log.len() / 60).max(1);
-    for (n, (at, bytes)) in log.iter().enumerate() {
-        let at = *at as usize;
-        // Only the first sector of it is there.
-        let torn = bytes.len().min(512);
-        disk[at..at + torn].copy_from_slice(&bytes[..torn]);
-        let is_near_end = n + 60 > log.len();
-        if n % step == 0 || is_near_end {
-            let again = Ram::new(disk.clone());
-            // The mark is what tells Windows to look at the disk.
-            let mut v = again
-                .open(true)
-                .unwrap_or_else(|e| panic!("cut at {n} of {}: {e}", log.len()));
-            v.close().unwrap();
-            let total = mft_io::read_boot_params_io(&mut again.disk()).unwrap().total_sectors;
-            let now = (total + 1) * 512;
-            assert!(now == size || now == old, "cut at {n}: the size is {now}");
-            // The old copy of the table may stay behind: one block, past the new end.
-            assert!(nobodys(&again, now) <= 1, "cut at {n}");
-            assert!(files(&again) == *was, "cut at {n}");
-            again.log();
-            let mended = again.data();
-            again
-                .resize(size)
-                .unwrap_or_else(|e| panic!("done again after a cut at {n}: {e}"));
-            whole(&again, size);
-            assert!(files(&again) == *was, "done again after a cut at {n}");
-            let second = again.log();
-            if second.len() > 2 {
-                let mut twice = mended;
-                for (at, bytes) in &second[..second.len() / 2] {
-                    twice[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+    let some: Vec<usize> = (0..log.len()).filter(|n| n % step == 0 || n + 60 > log.len()).collect();
+    assert!(some.len() > 30, "{}", some.len());
+    // Each thread writes the log once more for itself.
+    std::thread::scope(|s| {
+        for part in some.chunks(some.len().div_ceil(8)) {
+            let log = &log;
+            s.spawn(move || {
+                let (mut disk, mut done) = (start.to_vec(), 0);
+                for &n in part {
+                    for (at, bytes) in &log[done..n] {
+                        disk[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+                    }
+                    done = n;
+                    // Only the first sector of the last write is there.
+                    let (at, bytes) = (log[n].0 as usize, &log[n].1);
+                    let torn = bytes.len().min(512);
+                    let mut cut = disk.clone();
+                    cut[at..at + torn].copy_from_slice(&bytes[..torn]);
+                    after_a_cut(cut, n, size, was, old);
                 }
-                let twice = Ram::new(twice);
-                twice
-                    .resize(size)
-                    .unwrap_or_else(|e| panic!("cut at {n} and once more: {e}"));
-                whole(&twice, size);
-                assert!(files(&twice) == *was, "cut at {n} and once more");
-            }
-            tried += 1;
+            });
         }
-        disk[at..at + bytes.len()].copy_from_slice(bytes);
+    });
+}
+
+fn after_a_cut(disk: Vec<u8>, n: usize, size: u64, was: &BTreeMap<String, Vec<u8>>, old: u64) {
+    let again = Ram::new(disk);
+    let mut v = again.open(true).unwrap_or_else(|e| panic!("cut at {n}: {e}"));
+    v.close().unwrap();
+    let total = mft_io::read_boot_params_io(&mut again.disk()).unwrap().total_sectors;
+    let now = (total + 1) * 512;
+    assert!(now == size || now == old, "cut at {n}: the size is {now}");
+    // The old copy of the table may stay behind: one block, past the new end.
+    assert!(nobodys(&again, now) <= 1, "cut at {n}");
+    assert!(files(&again) == *was, "cut at {n}");
+    again.log();
+    let mended = again.data();
+    again
+        .resize(size)
+        .unwrap_or_else(|e| panic!("done again after a cut at {n}: {e}"));
+    whole(&again, size);
+    assert!(files(&again) == *was, "done again after a cut at {n}");
+    let second = again.log();
+    if second.len() > 2 {
+        let mut twice = mended;
+        for (at, bytes) in &second[..second.len() / 2] {
+            twice[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        let twice = Ram::new(twice);
+        twice
+            .resize(size)
+            .unwrap_or_else(|e| panic!("cut at {n} and once more: {e}"));
+        whole(&twice, size);
+        assert!(files(&twice) == *was, "cut at {n} and once more");
     }
-    assert!(tried > 30, "{tried}");
 }
 
 #[test]
@@ -390,6 +400,24 @@ fn larger_wherever_the_power_goes() {
     let was = files(&Ram::new(start.clone()));
     let start = longer(start, 6 * SIZE).data();
     cut(&start, 6 * SIZE, &was, SIZE);
+}
+
+/// The copy of the table lies in the middle of a disk made here, and few files leave it past the new end.
+#[test]
+fn the_copy_of_the_table_moves_wherever_the_power_goes() {
+    let r = Ram::new(vec![0; SIZE as usize]);
+    format(r.clone(), SIZE, 512, "").unwrap();
+    let mut v = r.open(true).unwrap();
+    for i in 0..40 {
+        let id = v.create(ROOT, &format!("{i}"), false).unwrap();
+        v.write(id, 0, &noise(i, 50_000)).unwrap();
+    }
+    v.close().unwrap();
+    let was = files(&r);
+    let start = r.data();
+    let size = r.open(true).unwrap().room().unwrap().least;
+    assert!(size < SIZE / 2, "{size}");
+    cut(&start, size, &was, SIZE);
 }
 
 #[test]

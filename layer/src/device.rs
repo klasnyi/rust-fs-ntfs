@@ -130,7 +130,7 @@ fn item(id: u64) -> Id {
     }
 }
 
-/// Opens the NTFS partition. `fd` has to stay open until `disks_close_ntfs`. Without `writable`
+/// Opens the NTFS partition; `at` as for `disks_format_ntfs`. `fd` has to stay open until `disks_close_ntfs`. Without `writable`
 /// nothing is ever written to it; `only_read` gets 0 or an `OnlyRead`.
 ///
 /// # Safety
@@ -138,6 +138,7 @@ fn item(id: u64) -> Id {
 #[no_mangle]
 pub unsafe extern "C" fn disks_open_ntfs(
     fd: c_int,
+    at: u64,
     size: u64,
     sector: u32,
     writable: bool,
@@ -146,10 +147,10 @@ pub unsafe extern "C" fn disks_open_ntfs(
     message: *mut c_char,
     room: usize,
 ) -> c_int {
-    work(fd, 0, size, c"".as_ptr(), message, room, |_, _| {
+    work(fd, at, size, c"".as_ptr(), message, room, |_, _| {
         let device = || Device {
             file: ManuallyDrop::new(File::from_raw_fd(fd)),
-            at: 0,
+            at,
         };
         let disk = || Ok(Disk::new(device(), size, sector)?);
         let (opened, why) = match writable {
@@ -345,6 +346,54 @@ pub unsafe extern "C" fn disks_free_ntfs(
         *free = v.info()?.free;
         Ok(())
     })
+}
+
+/// How small the volume may become and how large it is, lengths of its partition; `wall`: a `Wall`.
+///
+/// # Safety
+/// There is room for all the numbers.
+#[no_mangle]
+pub unsafe extern "C" fn disks_room_ntfs(
+    volume: *mut c_void,
+    least: *mut u64,
+    now: *mut u64,
+    wall: *mut c_int,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    on(volume, message, room, |v| {
+        let r = v.room()?;
+        (*least, *now, *wall) = (r.least, r.now, r.wall as c_int);
+        Ok(())
+    })
+}
+
+/// See `Volume::resize`. ECANCELED if `told` has stopped it.
+///
+/// # Safety
+/// `told` takes `context`.
+#[no_mangle]
+pub unsafe extern "C" fn disks_resize_ntfs(
+    volume: *mut c_void,
+    size: u64,
+    context: *mut c_void,
+    told: extern "C" fn(*mut c_void, u64, u64) -> bool,
+    message: *mut c_char,
+    room: usize,
+) -> c_int {
+    let mut stopped = false;
+    let done = on(volume, message, room, |v| {
+        let mut go = |done, all| {
+            stopped |= !told(context, done, all);
+            !stopped
+        };
+        v.resize(size, &mut go).map(|_| ())
+    });
+    if done != 0 && stopped {
+        libc::ECANCELED
+    } else {
+        done
+    }
 }
 
 /// # Safety
