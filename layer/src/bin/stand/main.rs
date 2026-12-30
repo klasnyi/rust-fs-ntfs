@@ -4,6 +4,8 @@
 //!   stand open <image> <offset>      for writing, as after a power cut, and closes
 //!   stand look <image> <offset>      everything on it: the kind as in device.rs, the size, the streams, the path
 //!   stand format <image> <offset> <size> <label>
+//!   stand room <image> <offset> <length of the partition>
+//!   stand resize <image> <offset> <length of the partition> <new length> [--power N] [--tear 4096|512]
 //!   stand states <image before the run> <offset> <log> <script> [--seed N] [--tear 4096|512] [--save <folder> <how many>]
 //!
 //! `--every N` sends the changes to the disk after every N operations, as time does in real work.
@@ -69,6 +71,7 @@ struct Image {
     writes: u64,
     /// After so many of them the power goes off.
     power: u64,
+    tear: u64,
     bytes: u64,
     barriers: u64,
 }
@@ -104,6 +107,7 @@ impl Image {
                 device: device.is_some(),
                 writes: 0,
                 power: u64::MAX,
+                tear: 4096,
                 bytes: 0,
                 barriers: 0,
             },
@@ -133,9 +137,10 @@ impl Raw for Image {
             return Err(format!("{} bytes at {offset} are not whole sectors", buf.len()));
         }
         if self.writes >= self.power {
-            // Of the last write only the first sector gets there.
+            // Of the last write only the first piece gets there, of those a disk writes whole.
+            let piece = (self.tear - offset % self.tear).min(buf.len() as u64) as usize;
             self.file
-                .write_all_at(&buf[..512], self.offset + offset)
+                .write_all_at(&buf[..piece], self.offset + offset)
                 .map_err(err("write"))?;
             println!("the power is off after {} writes", self.writes);
             std::process::exit(9);
@@ -451,7 +456,9 @@ fn main() {
         }),
         ["resize", image, offset, part, size, ..] => {
             let power = opt("--power", 1).map_or(u64::MAX, |s| s.parse().unwrap());
+            let tear = opt("--tear", 1).map_or(4096, |s| s.parse().unwrap());
             volume_in(image, offset, part, power).and_then(|mut v| {
+                v.disk.raw.tear = tear;
                 let t = Instant::now();
                 let done = v.resize(size.parse().unwrap(), &mut |_, _| true);
                 v.close().map_err(|e| format!("not closed: {e}"))?;

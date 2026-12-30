@@ -1,11 +1,12 @@
 """Windows makes a disk and fills it, the layer gives its volume another size, Windows judges: every file by its content, chkdsk, the size.
-python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N] [at=MB] [touch]
+python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N] [at=MB] [touch] [windows] [quiet] [tear=4096]
 `ours`: the volume is formatted by the layer; `cuts`: the power goes at each of the last writes, `moving`: at some while files move."""
 import hashlib, os, re, shutil, struct, subprocess as sp, sys, time, zlib
 
 STAND, WHAT, MORE = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3:]
 UNIT = next((m[5:] for m in MORE if m.startswith('unit=')), '4096')
 AT = next((int(m[3:]) for m in MORE if m.startswith('at=')), 0)
+TEAR = next((m[5:] for m in MORE if m.startswith('tear=')), '4096')
 FROM = next((int(m[5:]) for m in MORE if m.startswith('from=')), 1)
 GPT, OURS = 'gpt' in MORE, 'ours' in MORE
 IMAGE, MB = os.path.abspath('resize.vhd'), 1 << 20
@@ -180,7 +181,7 @@ def cuts(moving):
         for n in some:
             shutil.copyfile(base, IMAGE)
             if mb > 600: table(mb * MB)
-            stand('resize', mb, '--power', str(n), code=9); keep = IMAGE + '.cut'; shutil.copyfile(IMAGE, keep)
+            stand('resize', mb, '--power', str(n), '--tear', TEAR, code=9); keep = IMAGE + '.cut'; shutil.copyfile(IMAGE, keep)
             judge(f'{mb} MB, the power went after {n} of {writes}', was, clean=False)
             # And if it comes back to the app instead: it goes on.
             os.replace(keep, IMAGE); stand('resize', mb); judge(f'{mb} MB, done again', was)
@@ -205,6 +206,10 @@ def snapshots():
         with open('a.txt', 'w') as f: f.write('a')
         with open('s.txt', 'w') as f: f.write('put\ta.txt\t/new.txt')
         r = run(STAND, 'run', IMAGE, str(place()[0]), 's.txt', '--sync', 'none', '--device', str(place()[1])); print('    a small file →', r.returncode, (r.stdout + r.stderr).strip())
+    elif 'windows' in MORE:  # Windows makes its own partition smaller
+        r = part('attach vdisk', 'select partition 1', f'shrink desired={2000 - AT}'); print('   ', ' '.join(r.stdout.split())[-120:]); detach()
+    elif 'quiet' in MORE:  # nobody has looked at the disk in between
+        stand('resize', AT); table(AT * MB)
     else:
         n = AT or least(); resize(n, was)
     attach(); now = old(); print('    earlier states of files:', 'the same' if now == kept else now); detach()
