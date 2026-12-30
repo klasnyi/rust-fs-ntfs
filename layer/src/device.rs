@@ -357,13 +357,14 @@ pub unsafe extern "C" fn disks_room_ntfs(
     volume: *mut c_void,
     least: *mut u64,
     now: *mut u64,
+    most: *mut u64,
     wall: *mut c_int,
     message: *mut c_char,
     room: usize,
 ) -> c_int {
     on(volume, message, room, |v| {
         let r = v.room()?;
-        (*least, *now, *wall) = (r.least, r.now, r.wall as c_int);
+        (*least, *now, *most, *wall) = (r.least, r.now, r.most, r.wall as c_int);
         Ok(())
     })
 }
@@ -383,13 +384,10 @@ pub unsafe extern "C" fn disks_resize_ntfs(
 ) -> c_int {
     let mut stopped = false;
     let done = on(volume, message, room, |v| {
-        let mut go = |done, all| {
-            stopped |= !told(context, done, all);
-            !stopped
-        };
-        v.resize(size, &mut go).map(|_| ())
+        stopped = v.resize(size, &mut |done, all| told(context, done, all))?.is_none();
+        Ok(())
     });
-    if done != 0 && stopped {
+    if stopped {
         libc::ECANCELED
     } else {
         done

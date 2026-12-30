@@ -67,8 +67,23 @@ impl Holes {
         count
     }
 
-    pub fn is_used(map: &[u8], at: u64, count: u64) -> bool {
-        (at..at + count).all(|c| map[(c / 8) as usize] >> (c % 8) & 1 == 1)
+    /// Clears the bits of a place, and tells whether every one of them was there.
+    pub fn strike(map: &mut [u8], at: u64, count: u64) -> bool {
+        let (mut c, end) = (at, at + count);
+        while c < end {
+            let byte = &mut map[(c / 8) as usize];
+            let (bits, n) = if c % 8 == 0 && c + 8 <= end {
+                (0xFF, 8)
+            } else {
+                (1 << (c % 8), 1)
+            };
+            if *byte & bits != bits {
+                return false;
+            }
+            *byte &= !bits;
+            c += n;
+        }
+        true
     }
 
     fn look(&mut self) {
@@ -109,6 +124,7 @@ impl Holes {
             }
             if self.some.is_empty() && self.more {
                 self.look();
+                continue;
             }
             let (n, at) = self.some.pop_last()?;
             self.mark(at, n);
@@ -132,7 +148,6 @@ mod tests {
         }
         assert_eq!(Holes::used(&map, 64), 64 - 18);
         assert_eq!(Holes::used(&map, 33), 33 - 16);
-        assert!(Holes::is_used(&map, 3, 5) && !Holes::is_used(&map, 3, 6));
         let mut h = Holes::new(&map, 64);
         assert_eq!(h.one(4), Some(30));
         assert_eq!(h.take(12), Some(vec![(8, 10), (0, 2)]));
@@ -140,6 +155,27 @@ mod tests {
         // What is past the end does not count.
         assert_eq!(Holes::new(&map, 12).take(8), None);
         assert_eq!(Holes::new(&map, 12).take(7), Some(vec![(8, 4), (0, 3)]));
+    }
+
+    #[test]
+    fn a_place_is_struck_out_once() {
+        let mut map = vec![0xFFu8; 4];
+        map[3] = 0x0F;
+        assert!(Holes::strike(&mut map, 5, 20));
+        assert_eq!(map, [0x1F, 0, 0, 0x0E]);
+        assert!(!Holes::strike(&mut map, 4, 2) && !Holes::strike(&mut map, 24, 1) && !Holes::strike(&mut map, 27, 2));
+    }
+
+    #[test]
+    fn the_last_piece_is_not_longer_than_what_is_left() {
+        // 3 free and 1 used, as many times as are kept; behind them 2 free and 2 used.
+        let mut map = vec![0x88u8; KEPT / 2];
+        map.extend([0xCC; 500]);
+        let mut h = Holes::new(&map, map.len() as u64 * 8);
+        assert_eq!(h.take(3 * KEPT as u64).unwrap().len(), KEPT);
+        assert_eq!(h.take(1).unwrap().len(), 1);
+        assert_eq!(h.take(1999).unwrap().iter().map(|p| p.1).sum::<u64>(), 1999);
+        assert!(h.take(1).is_none());
     }
 
     #[test]

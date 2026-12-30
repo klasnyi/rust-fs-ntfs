@@ -597,8 +597,23 @@ fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
             };
             // A file whose own record is damaged may be read from a place of the disk itself, and what is there changes.
             let own = |k: &(u64, String)| known.get(k).is_some_and(|n| !bad.contains(n));
-            let lost = was.iter().find(|(k, c)| own(k) && now.get(k) != Some(c));
-            lost.map(|((f, n), _)| format!("the file '{n}' in {} is another one, {done:?}", f & RECORD))
+            let lost = |now: &Content, when| {
+                let lost = was.iter().find(|(k, c)| own(k) && now.get(k) != Some(c));
+                lost.map(|((f, n), _)| format!("the file '{n}' in {} is another one {when}, {done:?}", f & RECORD))
+            };
+            if done.is_err() || closed.is_err() {
+                return lost(&now, "at once");
+            }
+            // Whatever is free now is free indeed: a new file takes all of it, and the others stay.
+            let mut v = Volume::open(ram.disk(), true).ok()?;
+            if let Ok(id) = v.create(ROOT, "\u{1}new", false) {
+                let (mut at, piece) = (0, vec![0xA5; 1 << 20]);
+                while v.write(id, at, &piece).is_ok() {
+                    at += piece.len() as u64;
+                }
+            }
+            let _ = v.close();
+            lost(&now, "at once").or_else(|| lost(&files(&ram).ok()?, "after a new one"))
         }));
         let bad = match all {
             Err(why) => Some(format!(

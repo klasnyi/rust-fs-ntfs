@@ -462,7 +462,7 @@ fn main() {
                 let t = Instant::now();
                 let done = v.resize(size.parse().unwrap(), &mut |_, _| true);
                 v.close().map_err(|e| format!("not closed: {e}"))?;
-                let moved = done.map_err(|e| e.to_string())?.moved >> 20;
+                let moved = done.map_err(|e| e.to_string())?.expect("nobody stops it").moved >> 20;
                 let (time, writes) = (t.elapsed().as_secs_f64(), v.disk.raw.writes);
                 println!("{moved} MB moved, {writes} writes, {time:.1} s");
                 Ok(0)

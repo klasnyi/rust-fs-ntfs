@@ -18,12 +18,15 @@ use fs_ntfs::data_runs::{self, DataRun};
 use fs_ntfs::error::Error;
 use fs_ntfs::mft_io::{self, BootParams};
 use fs_ntfs::{attr_resize, bitmap, mft_bitmap, mft_inventory};
+use std::collections::HashSet;
 
 /// So much is moved in one change at most, and no more than this waits to be written down.
 const STEP: u64 = 1 << 30;
 /// The table of files is read in pieces of this length.
 const READ: u64 = 1 << 20;
 const MB: u64 = 1 << 20;
+/// Clusters of a volume.
+const MOST: u64 = u32::MAX as u64;
 
 const TABLE: u64 = 0;
 const COPY: u64 = 1;
@@ -48,6 +51,8 @@ pub enum Wall {
 pub struct Room {
     pub least: u64,
     pub now: u64,
+    /// Windows takes no volume with more blocks.
+    pub most: u64,
     pub wall: Wall,
 }
 
@@ -70,7 +75,8 @@ struct Part {
     /// Blocks come in so many at least: a record of the table may be longer than a block, and lies in one piece.
     whole: bool,
     runs: Vec<DataRun>,
-    /// So many bytes the list of its places may take.
+    /// So many bytes the list of its places takes, and so many it may take.
+    list: usize,
     room: usize,
 }
 
@@ -186,35 +192,62 @@ fn put(r: &mut [u8], nth: usize, runs: &[DataRun], lengths: Option<[u64; 3]>) ->
     attr_resize::replace_attribute(r, a.attr_offset, &new)
 }
 
-/// Everything in the record that lies outside it.
-fn parts_in(number: u64, r: &[u8], cluster: u64) -> Result<Vec<Part>> {
-    let owner = r
-        .get(0x20..0x26)
-        .map_or(0, |b| b.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)));
+fn u64_at(r: &[u8], at: usize) -> u64 {
+    r.get(at..at + 8)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+}
+
+/// The file the record belongs to, and whether it only continues that of the file.
+fn owner(number: u64, r: &[u8]) -> (u64, bool) {
     // A part of the table itself tells of record 0 only by the number of times that one was used.
-    let is_more = r.get(0x20..0x28).is_some_and(|b| b != [0; 8]);
+    match u64_at(r, 0x20) {
+        0 => (number, false),
+        n => (n & 0xFFFF_FFFF_FFFF, true),
+    }
+}
+
+/// Everything in the record that lies outside it. A record that does not tell all of it is an error: what it hides would be cut off.
+fn parts_in(number: u64, r: &[u8], cluster: u64) -> Result<Vec<Part>> {
+    let damaged = || Error::io(format!("the record {number} is damaged"));
+    let (file, is_more) = owner(number, r);
     let spare = u32_at(r, 0x1C).saturating_sub(u32_at(r, 0x18)) / 8 * 8;
+    let first = r
+        .get(0x14..0x16)
+        .map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let last = attr_io::iter_attributes(r)
+        .last()
+        .map_or(first, |a| a.attr_offset + a.attr_length);
+    if u32_at(r, last) != 0xFFFF_FFFF {
+        return Err(damaged());
+    }
     let mut out = Vec::new();
     for (nth, a) in attr_io::iter_attributes(r).enumerate().filter(|(_, a)| !a.is_resident) {
         let head = usize::from(a.non_resident_mapping_pairs_offset.unwrap_or(0));
         let list = r.get(a.attr_offset + head..a.attr_offset + a.attr_length);
-        let list = list.ok_or_else(|| Error::io(format!("the record {number} is damaged")))?;
+        let list = list.ok_or_else(damaged)?;
+        let runs = data_runs::decode_runs(list)?;
+        // The first cluster of the file told of here, and the last one.
+        let [from, to] = [0x10, 0x18].map(|at| u64_at(r, a.attr_offset + at));
+        if to.wrapping_add(1).wrapping_sub(from) != length(&runs) {
+            return Err(damaged());
+        }
         out.push(Part {
             record: number,
             nth,
             kind: a.type_code,
-            file: if is_more { owner } else { number },
+            file,
             is_more,
             whole: number == TABLE && cluster < r.len() as u64,
-            runs: data_runs::decode_runs(list)?,
+            runs,
+            list: list.len(),
             room: list.len() + spare,
         });
     }
     Ok(out)
 }
 
-/// Goes through every record in use. One that cannot be read stops it: nobody knows what it tells of.
-fn each_record<R: Raw>(d: &mut Disk<R>, f: &mut dyn FnMut(&mut Disk<R>, u64, &[u8]) -> Result<()>) -> Result<()> {
+/// Goes through every record in use until it hears `false`. One that cannot be read stops it: nobody knows what it tells of.
+fn each_record<R: Raw>(d: &mut Disk<R>, f: &mut dyn FnMut(u64, &[u8]) -> Result<bool>) -> Result<()> {
     let (boot, count) = mft_inventory::mft_slot_count_io(d)?;
     let in_use = mft_bitmap::locate_io(d)?;
     let size = boot.file_record_size;
@@ -234,12 +267,14 @@ fn each_record<R: Raw>(d: &mut Disk<R>, f: &mut dyn FnMut(&mut Disk<R>, u64, &[u
                 && mft_io::apply_fixup_on_read(r, boot.bytes_per_sector).is_ok()
                 && u32_at(r, 0x2C) as u64 == number & 0xFFFF_FFFF;
             if is_it {
-                if mft_io::record_flags(r) & 1 == 1 {
-                    f(d, number, r)?;
+                if mft_io::record_flags(r) & 1 == 1 && !f(number, r)? {
+                    return Ok(());
                 }
             } else if mft_bitmap::is_allocated_io(d, &in_use, number)? {
                 let (_, r) = mft_io::read_mft_record_io(d, number)?;
-                f(d, number, &r)?;
+                if !f(number, &r)? {
+                    return Ok(());
+                }
             }
         }
         first += n;
@@ -277,6 +312,9 @@ impl Survey {
         let map = bitmap::locate_bitmap_io(d)?;
         let bits = bitmap::read_range_io(d, &map, 0, all)?;
         let used = Holes::used(&bits, all);
+        // What nobody has told of yet.
+        let mut left = bits.clone();
+        let mut names = HashSet::new();
         let mut s = Survey {
             boot,
             all,
@@ -287,40 +325,48 @@ impl Survey {
             own: Vec::new(),
             copy: Vec::new(),
         };
-        each_record(d, &mut |d, number, r| {
-            for p in parts_in(number, r, s.boot.cluster_size)? {
-                s.note(d, p, r)?;
+        each_record(d, &mut |number, r| {
+            if holds_snapshots(r) {
+                names.insert(owner(number, r).0);
             }
-            Ok(())
+            for p in parts_in(number, r, s.boot.cluster_size)? {
+                s.note(p, &mut left)?;
+            }
+            Ok(true)
         })?;
+        // The name may be told in another record than the places, and after them.
+        if !names.is_empty() {
+            each_record(d, &mut |number, r| {
+                if names.contains(&owner(number, r).0) {
+                    let ends = parts_in(number, r, s.boot.cluster_size)?
+                        .into_iter()
+                        .map(|p| end(&p.runs));
+                    s.snapshots = ends.fold(s.snapshots, u64::max);
+                }
+                Ok(true)
+            })?;
+        }
         Ok(s)
     }
 
-    fn note<R: Raw>(&mut self, d: &mut Disk<R>, p: Part, r: &[u8]) -> Result<()> {
+    fn note(&mut self, p: Part, left: &mut [u8]) -> Result<()> {
         let end = end(&p.runs);
-        // Whatever is moved goes to places marked as free: nothing may lie there.
+        // Whatever is moved goes to places marked as free: nothing may lie there. And what it leaves becomes free: it has to be of one file.
         let mut used = p.runs.iter().filter_map(|r| Some((r.lcn?, r.length)));
-        if end > self.all || !used.all(|(at, n)| Holes::is_used(&self.map, at, n)) {
+        if end > self.all || !used.all(|(at, n)| Holes::strike(left, at, n)) {
             return Err(Error::refused(format!(
-                "the places of record {} are not marked as used",
+                "the places of record {} are not marked as used, or are those of another file too",
                 p.record
             )));
         }
         match p.file {
             BAD if end > 0 => return Err(Error::refused("the disk has bad places")),
+            MAP | COPY | BAD if p.is_more => return Err(Error::refused("the map is told of in several records")),
             // The first sector tells where the table begins; it tells of the rest itself.
             TABLE if !p.is_more => self.system = self.system.max(p.first_of_table()),
             TABLE | LOG | BOOT => self.system = self.system.max(end),
             MAP => self.own = p.runs,
             COPY => self.copy = p.runs,
-            _ if end > self.snapshots => {
-                let is_first = p.file == p.record;
-                let mine = is_first && holds_snapshots(r)
-                    || !is_first && holds_snapshots(&mft_io::read_mft_record_io(d, p.file)?.1);
-                if mine {
-                    self.snapshots = end;
-                }
-            }
             _ => {}
         }
         Ok(())
@@ -332,32 +378,38 @@ impl Survey {
         self.system.max(self.snapshots).max(end(&own))
     }
 
-    /// The files that lie past `all`, by their records, and how many clusters of them; `None` if they do not fit before it.
-    fn far<R: Raw>(&self, d: &mut Disk<R>, all: u64) -> Result<Option<(Vec<u64>, u64)>> {
+    /// The files that lie past `all`, by their records, and how many clusters of them. If they do not fit before it, the first that does not.
+    #[allow(clippy::type_complexity)]
+    fn far<R: Raw>(&self, d: &mut Disk<R>, all: u64) -> Result<std::result::Result<(Vec<u64>, u64), Option<Part>>> {
         let mut holes = Holes::new(&self.map, all);
         if self.wall(all) > all || end(&self.copy) > all && holes.one(length(&self.copy)).is_none() {
-            return Ok(None);
+            return Ok(Err(None));
         }
-        let (mut some, mut count, mut fits) = (Vec::new(), 0, true);
-        each_record(d, &mut |_, number, r| {
-            if !fits {
-                return Ok(());
-            }
-            for p in parts_in(number, r, self.boot.cluster_size)?
+        let (mut some, mut count, mut not) = (Vec::new(), 0, None);
+        each_record(d, &mut |number, r| {
+            // One record has room for the longer lists of all its parts together.
+            let mut longer = 0;
+            for mut p in parts_in(number, r, self.boot.cluster_size)?
                 .into_iter()
                 .filter(|p| p.moves() && end(&p.runs) > all)
             {
-                match p.steps(&mut holes, all, self.boot.cluster_size)? {
-                    Some(steps) => count += steps.iter().flatten().map(|m| m.length).sum::<u64>(),
-                    None => fits = false,
-                }
+                p.room = p.room.saturating_sub(longer);
+                let Some((steps, list)) = p.steps(&mut holes, all, self.boot.cluster_size)? else {
+                    not = Some(p);
+                    return Ok(false);
+                };
+                count += steps.iter().flatten().map(|m| m.length).sum::<u64>();
+                longer += list.saturating_sub(p.list);
                 if some.last() != Some(&number) {
                     some.push(number);
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
-        Ok(fits.then_some((some, count)))
+        Ok(match not {
+            Some(p) => Err(Some(p)),
+            None => Ok((some, count)),
+        })
     }
 }
 
@@ -375,8 +427,10 @@ impl Part {
         }
     }
 
-    /// What goes where, change by change; `None` if there is no place for it, or no room in its record to tell of so many pieces.
-    fn steps(&self, holes: &mut Holes, all: u64, cluster: u64) -> Result<Option<Vec<Vec<Move>>>> {
+    /// What goes where, change by change, and how long the list of its places is then; `None` if there is no place for it, or no room in
+    /// its record to tell of so many pieces.
+    #[allow(clippy::type_complexity)]
+    fn steps(&self, holes: &mut Holes, all: u64, cluster: u64) -> Result<Option<(Vec<Vec<Move>>, usize)>> {
         let most = (STEP / cluster).max(1);
         let mut steps = vec![Vec::new()];
         let mut left = most;
@@ -391,7 +445,8 @@ impl Part {
             } else {
                 holes.take(count)
             };
-            let Some(pieces) = pieces else {
+            // The list has at least 3 bytes for each of them.
+            let Some(pieces) = pieces.filter(|p| p.len() * 3 <= self.room) else {
                 return Ok(None);
             };
             for (mut to, mut count) in pieces {
@@ -407,14 +462,15 @@ impl Part {
             }
         }
         steps.retain(|s| !s.is_empty());
-        let mut runs = self.runs.clone();
+        let (mut runs, mut list) = (self.runs.clone(), self.list);
         for s in &steps {
             runs = moved(&runs, s);
-            if data_runs::encode_runs(&runs)?.len().next_multiple_of(8) > self.room {
+            list = data_runs::encode_runs(&runs)?.len().next_multiple_of(8);
+            if list > self.room {
                 return Ok(None);
             }
         }
-        Ok(Some(steps))
+        Ok(Some((steps, list)))
     }
 }
 
@@ -531,9 +587,12 @@ fn fit_map<R: Raw>(d: &mut Disk<R>, all: u64, more: &[(u64, u64)]) -> Result<()>
 impl<R: Raw> Volume<R> {
     /// How small the volume may become, and how large it is now.
     pub fn room(&mut self) -> Result<Room> {
+        self.can_change()?;
         let s = Survey::of(&mut self.disk)?;
         let sector = u64::from(s.boot.bytes_per_sector);
         let now = (s.boot.total_sectors + 1) * sector;
+        let most = MOST * s.boot.cluster_size + sector;
+        let mut hard: Vec<Part> = Vec::new();
         let size = |all: u64| (all * s.boot.cluster_size + sector).next_multiple_of(MB).min(now);
         // An NTFS volume full to the last place cannot be worked with.
         let files = s.used + s.used / 50 + 4 * MB / s.boot.cluster_size;
@@ -549,40 +608,77 @@ impl<R: Raw> Volume<R> {
         loop {
             let least = size(all);
             if least >= now {
-                return Ok(Room { least: now, now, wall });
+                return Ok(Room {
+                    least: now,
+                    now,
+                    most,
+                    wall,
+                });
             }
-            if s.far(&mut self.disk, clusters(&s.boot, least / sector - 1))?.is_some() {
-                return Ok(Room { least, now, wall });
+            let there = clusters(&s.boot, least / sector - 1);
+            // To go through the whole table takes long on a large disk: first those that did not fit before.
+            let mut fits = true;
+            for p in &hard {
+                fits = fits
+                    && p.steps(&mut Holes::new(&s.map, there), there, s.boot.cluster_size)?
+                        .is_some();
+            }
+            if fits {
+                match s.far(&mut self.disk, there)? {
+                    Ok(_) => return Ok(Room { least, now, most, wall }),
+                    Err(not) => hard.extend(not),
+                }
             }
             all += ((s.all - all) / 4).max(MB / s.boot.cluster_size).max(1);
         }
     }
 
+    /// Without a journal nothing would finish the work after a power cut.
+    fn can_change(&self) -> Result<()> {
+        match self.disk.journal {
+            Some(_) => Ok(()),
+            None => Err(Error::refused("the disk has no journal, or an unusual one")),
+        }
+    }
+
     /// `size`: that of the partition from now on, of the one the volume lies in at most. `told` hears how many bytes of how many have
-    /// moved; its `false` stops the work, and the size stays. Whatever fails, every file is whole.
-    pub fn resize(&mut self, size: u64, told: &mut dyn FnMut(u64, u64) -> bool) -> Result<Resized> {
+    /// moved; its `false` stops the work: `None`, and the size stays. Whatever fails, every file is whole.
+    pub fn resize(&mut self, size: u64, told: &mut dyn FnMut(u64, u64) -> bool) -> Result<Option<Resized>> {
+        self.can_change()?;
         let boot = mft_io::read_boot_params_io(&mut self.disk)?;
         let sector = u64::from(boot.bytes_per_sector);
-        if size > self.disk.size() || size % sector != 0 || size < MB || self.disk.journal.is_none() {
+        if size > self.disk.size() || size % sector != 0 || size < MB {
             return Err(Error::refused("such a size cannot be made"));
         }
         let total = size / sector - 1;
+        if clusters(&boot, total) > MOST {
+            return Err(Error::refused("Windows takes no volume with so many blocks"));
+        }
         let moved = if total < boot.total_sectors {
             self.shrink(total, told)?
         } else {
             self.grow(total)?;
-            0
+            Some(0)
         };
         // What was counted before is of another map.
         self.free = None;
         self.disk.taken = 0;
-        Ok(Resized { size, moved })
+        Ok(moved.map(|moved| Resized { size, moved }))
     }
 
-    fn shrink(&mut self, total: u64, told: &mut dyn FnMut(u64, u64) -> bool) -> Result<u64> {
+    /// The first sector, where it tells of the volume and of its table.
+    fn set_first(&mut self, at: usize, value: u64) -> Result<()> {
+        let done = self
+            .disk
+            .change_first(|b| b[at..at + 8].copy_from_slice(&value.to_le_bytes()));
+        self.broken |= done.is_err();
+        Ok(done?)
+    }
+
+    fn shrink(&mut self, total: u64, told: &mut dyn FnMut(u64, u64) -> bool) -> Result<Option<u64>> {
         let s = Survey::of(&mut self.disk)?;
         let all = clusters(&s.boot, total);
-        let Some((far, count)) = s.far(&mut self.disk, all)? else {
+        let Ok((far, count)) = s.far(&mut self.disk, all)? else {
             return Err(Error::no_space("the files do not fit"));
         };
         // The same places in the same order as `far` has found them.
@@ -601,7 +697,7 @@ impl<R: Raw> Volume<R> {
                 .into_iter()
                 .filter(|p| p.moves() && end(&p.runs) > all)
             {
-                let steps = p
+                let (steps, _) = p
                     .steps(&mut holes, all, cluster)?
                     .ok_or_else(|| Error::no_space("the files do not fit"))?;
                 let mut runs = p.runs.clone();
@@ -613,7 +709,7 @@ impl<R: Raw> Volume<R> {
                     }
                     if !told(done * cluster, count * cluster) {
                         self.sync()?;
-                        return Err(Error::refused("stopped"));
+                        return Ok(None);
                     }
                     runs = moved(&runs, &step);
                     self.change(|d| {
@@ -637,13 +733,15 @@ impl<R: Raw> Volume<R> {
                 }
             }
         }
-        told(count * cluster, count * cluster);
+        let goes_on = told(count * cluster, count * cluster);
         self.sync()?;
-        self.disk
-            .change_first(|b| b[0x28..0x30].copy_from_slice(&total.to_le_bytes()))?;
+        if !goes_on {
+            return Ok(None);
+        }
+        self.set_first(0x28, total)?;
         self.change(|d| fit_map(d, all, &[]))?;
         self.sync()?;
-        Ok(count * cluster)
+        Ok(Some(count * cluster))
     }
 
     /// The copy of the first records of the table goes to `to`. Until the first sector tells of the new place, both are the same.
@@ -679,8 +777,13 @@ impl<R: Raw> Volume<R> {
                 let at = mft_io::mft_record_offset_io(d, &boot, number)?;
                 d.read_exact_at(at, r)?;
             }
-            for at in [old, to] {
-                d.write_all_at(at * cluster, &b)?;
+            d.write_all_at(to * cluster, &b)?;
+            // The old one still counts: record by record, a large piece would go past the journal.
+            for (at, r) in (old * cluster..)
+                .step_by(boot.file_record_size as usize)
+                .zip(b.chunks(boot.file_record_size as usize))
+            {
+                d.write_all_at(at, r)?;
             }
             Ok(())
         })?;
@@ -689,8 +792,7 @@ impl<R: Raw> Volume<R> {
     }
 
     fn lead_to_copy(&mut self, old: u64, to: u64, count: u64) -> Result<()> {
-        self.disk
-            .change_first(|b| b[0x38..0x40].copy_from_slice(&to.to_le_bytes()))?;
+        self.set_first(0x38, to)?;
         self.change(|d| {
             let map = bitmap::locate_bitmap_io(d)?;
             bitmap::free_io(d, &map, old, count)
@@ -699,6 +801,8 @@ impl<R: Raw> Volume<R> {
     }
 
     fn grow(&mut self, target: u64) -> Result<()> {
+        // The map may have to take free places, and on a damaged disk a file may lie there.
+        Survey::of(&mut self.disk)?;
         loop {
             let boot = mft_io::read_boot_params_io(&mut self.disk)?;
             if boot.total_sectors == target {
@@ -707,26 +811,27 @@ impl<R: Raw> Volume<R> {
             let now = clusters(&boot, boot.total_sectors);
             let map = bitmap::locate_bitmap_io(&mut self.disk)?;
             let (_, r) = mft_io::read_mft_record_io(&mut self.disk, MAP)?;
-            let have = parts_in(MAP, &r, boot.cluster_size)?
-                .first()
-                .map_or(0, |p| length(&p.runs));
+            let parts = parts_in(MAP, &r, boot.cluster_size)?;
+            let own = parts.first().ok_or_else(|| Error::io("no map of used places"))?;
+            let have = length(&own.runs);
             let need = map_bytes(clusters(&boot, target)).div_ceil(boot.cluster_size).max(have);
             let bits = bitmap::read_range_io(&mut self.disk, &map, 0, now)?;
             // On a full disk the map grows as far as it can, and then there are free places for the rest of it.
             let free = now - Holes::used(&bits, now);
-            let can = need.min(have + free);
+            let mut more = Holes::new(&bits, now)
+                .take(need.min(have + free) - have)
+                .ok_or_else(|| Error::no_space("the map of used places"))?;
+            // Its record has room for so many pieces, and for one more next time. A piece takes 11 bytes at most, the largest come first.
+            more.truncate(((own.room - own.list) / 12).saturating_sub(1).max(1));
+            let can = have + more.iter().map(|p| p.1).sum::<u64>();
             let total = target.min(can * boot.cluster_size * 8 * boot.sectors_per_cluster);
             if total <= boot.total_sectors {
                 return Err(Error::no_space("the map of used places cannot grow"));
             }
-            let more = Holes::new(&bits, now)
-                .take(can - have)
-                .ok_or_else(|| Error::no_space("the map of used places"))?;
             let all = clusters(&boot, total);
             self.change(|d| fit_map(d, all, &more))?;
             self.sync()?;
-            self.disk
-                .change_first(|b| b[0x28..0x30].copy_from_slice(&total.to_le_bytes()))?;
+            self.set_first(0x28, total)?;
         }
     }
 
@@ -747,6 +852,13 @@ impl<R: Raw> Volume<R> {
         let d = &mut self.disk;
         let boot = mft_io::read_boot_params_io(d).ok()?;
         let all = clusters(&boot, boot.total_sectors);
+        // Whoever has changed the size has changed it in the copy of the first sector too. Otherwise it is damaged, and the map is right.
+        let [mut first, mut copy] = [[0; 512]; 2];
+        d.read_exact_at(0, &mut first).ok()?;
+        d.read_exact_at(boot.total_sectors.checked_mul(512)?, &mut copy).ok()?;
+        if first != copy {
+            return None;
+        }
         let bad = parts_in(BAD, &mft_io::read_mft_record_io(d, BAD).ok()?.1, boot.cluster_size).ok()?;
         let longer = bad.iter().map(|p| length(&p.runs)).max()?;
         // The engine counts no more of it than the first sector tells of.
