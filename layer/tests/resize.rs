@@ -873,8 +873,8 @@ fn a_volume_does_not_get_more_blocks_than_windows_takes() {
 fn take_all_but(r: &Ram, keep: impl Fn(u64) -> bool) {
     let mut d = r.disk();
     let map = bitmap::locate_bitmap_io(&mut d).unwrap();
-    let bits = bitmap::read_range_io(&mut d, &map, 0, SIZE / 4096 - 1).unwrap();
-    for c in (0..SIZE / 4096 - 1).filter(|&c| bits[c as usize / 8] >> (c % 8) & 1 == 0 && !keep(c)) {
+    let bits = bitmap::read_range_io(&mut d, &map, 0, map.total_bits).unwrap();
+    for c in (0..map.total_bits).filter(|&c| bits[c as usize / 8] >> (c % 8) & 1 == 0 && !keep(c)) {
         bitmap::allocate_io(&mut d, &map, c, 1).unwrap();
     }
     d.commit().unwrap();
@@ -985,4 +985,103 @@ fn after_a_failure_at_the_first_sector_the_disk_stays_marked() {
     r.resize(SIZE - MB).unwrap();
     whole(&r, SIZE - MB);
     assert!(files(&r) == was);
+}
+
+/// On a full disk the map grows with the volume, piece by piece, and the volume is of some size between for a while.
+#[test]
+fn a_full_disk_grows_wherever_the_power_goes() {
+    let r = Ram::new(vec![0; SIZE as usize]);
+    let mut d = r.disk();
+    fs_ntfs::mkfs::format_filesystem(&mut d, SIZE, 1024, 1024, None, Some(1)).unwrap();
+    d.commit().unwrap();
+    let mut v = r.open(true).unwrap();
+    for i in 0..60 {
+        let id = v.create(ROOT, &format!("{i}"), false).unwrap();
+        v.write(id, 0, &noise(i, 50_000)).unwrap();
+    }
+    v.close().unwrap();
+    let was = files(&r);
+    // Files nobody sees take everything but one block: the places are the same as on a full disk.
+    let mut d = r.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let one = bitmap::find_free_run_io(&mut d, &map, 1, 9_000).unwrap().unwrap();
+    take_all_but(&r, |c| c == one);
+    let start = longer(r.data(), 3 * SIZE).data();
+    let log = {
+        let r = Ram::new(start.clone());
+        r.resize(3 * SIZE).unwrap();
+        r.log()
+    };
+    let mut sizes = std::collections::BTreeSet::new();
+    let some = (0..log.len()).step_by((log.len() / 60).max(1));
+    let mut disk = start.clone();
+    let mut done = 0;
+    for n in some {
+        for (at, bytes) in &log[done..n] {
+            disk[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        done = n;
+        let r = Ram::new(disk.clone());
+        r.open(true).unwrap().close().unwrap();
+        let now = (mft_io::read_boot_params_io(&mut r.disk()).unwrap().total_sectors + 1) * 512;
+        sizes.insert(now);
+        nobodys(&r, now);
+        assert!(files(&r) == was, "cut at {n}");
+        r.resize(3 * SIZE).unwrap();
+        nobodys(&r, 3 * SIZE);
+        assert!(files(&r) == was, "done again after a cut at {n}");
+    }
+    assert!(sizes.len() > 2, "{sizes:?}");
+}
+
+/// Programs that move partitions leave another number of the disk in the copy of the first sector.
+#[test]
+fn a_map_too_long_is_cut_also_where_the_copy_of_the_first_sector_differs() {
+    let r = Ram::new(used(SIZE));
+    r.0.lock().unwrap().data[0x48] ^= 0xFF;
+    let start = longer(r.data(), 6 * SIZE).data();
+    let r = Ram::new(start.clone());
+    let was = parts(&mut r.disk()).into_iter().find(|p| p.record == 6).unwrap();
+    r.resize(6 * SIZE).unwrap();
+    let mut disk = start;
+    for (at, bytes) in r.log().iter().take_while(|w| w.0 < 6 * SIZE - 512) {
+        disk[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+    }
+    let r = Ram::new(disk);
+    let map = |r: &Ram| parts(&mut r.disk()).into_iter().find(|p| p.record == 6).unwrap();
+    assert!(map(&r).size > was.size, "the power went too early");
+    r.open(true).unwrap().close().unwrap();
+    assert_eq!(map(&r).size, was.size);
+}
+
+/// Windows keeps a stream of its own beside the map, and on a large disk it may lie outside the record.
+#[test]
+fn another_stream_of_the_map_is_not_taken_for_it() {
+    let r = Ram::new(used(SIZE));
+    let mut v = r.open(true).unwrap();
+    let id = v.create(ROOT, "временный", false).unwrap();
+    v.set_attribute(id, "com.apple.test", Some(&noise(5, 9_000))).unwrap();
+    v.close().unwrap();
+    let mut d = r.disk();
+    let record = id & 0xffff_ffff_ffff;
+    let p = parts(&mut d).into_iter().find(|p| p.record == record).unwrap();
+    let to = relocate(&r, &p, 0, true);
+    let (_, bytes) = mft_io::read_mft_record_io(&mut r.disk(), record).unwrap();
+    let a = attr_io::iter_attributes(&bytes).nth(p.nth).unwrap();
+    let stream = bytes[a.attr_offset..a.attr_offset + a.attr_length].to_vec();
+    let mut v = r.open(true).unwrap();
+    let id = v.find(ROOT, "временный").unwrap();
+    v.set_attribute(id, "com.apple.test", None).unwrap();
+    v.close().unwrap();
+    let mut d = r.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    bitmap::allocate_io(&mut d, &map, to, p.runs[0].1).unwrap();
+    mft_io::update_mft_record_io(&mut d, 6, |r| attr_resize::insert_attribute_sorted(r, &stream)).unwrap();
+    d.commit().unwrap();
+    whole(&r, SIZE);
+    let room = r.open(true).unwrap().room().unwrap();
+    assert!(room.wall == Wall::System && room.least > to * 4096, "{room:?}");
+    let r = longer(r.data(), 6 * SIZE);
+    r.resize(6 * SIZE).unwrap();
+    whole(&r, 6 * SIZE);
 }

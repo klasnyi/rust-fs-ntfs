@@ -73,7 +73,7 @@ int disks_room_ntfs(void *volume, uint64_t *least, uint64_t *now, uint64_t *most
 
 /// The volume gets the size of a partition of `size` bytes; the disk has been opened with a partition at least as long, now and then.
 /// The files stay. `told` hears how many bytes of how many have moved, and stops the work with `false`: ECANCELED, and the size is what it was. ENOSPC: the files do
-/// not fit. After any error the volume is as long as it was or as it should be, and every file is whole.
+/// not fit. After any error the volume is as long as it was, as it should be or, on a nearly full disk that grows, something between, and every file is whole.
 int disks_resize_ntfs(void *volume, uint64_t size, void *context, bool (*told)(void *context, uint64_t done, uint64_t all),
                       char *message, size_t room);
 int disks_free_ntfs(void *volume, uint64_t *free, char *message, size_t room);

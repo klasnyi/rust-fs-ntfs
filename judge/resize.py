@@ -206,6 +206,7 @@ def snapshots():
         with open('a.txt', 'w') as f: f.write('a')
         with open('s.txt', 'w') as f: f.write('put\ta.txt\t/new.txt')
         r = run(STAND, 'run', IMAGE, str(place()[0]), 's.txt', '--sync', 'none', '--device', str(place()[1])); print('    a small file →', r.returncode, (r.stdout + r.stderr).strip())
+        was['T:\\new.txt'] = hashlib.sha256(b'a').hexdigest()
     else:  # chkdsk /scan makes a snapshot of its own, and for that Windows throws the older ones away: it comes last
         n = AT or least(); stand('resize', n); table(n * MB)
     attach(); now = old(); print('    earlier states of files:', 'the same' if now == kept else now); detach()

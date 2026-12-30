@@ -114,10 +114,11 @@ impl Holes {
         Some(at)
     }
 
-    /// As few places as there can be, `(start, length)`.
-    pub fn take(&mut self, mut count: u64) -> Option<Vec<(u64, u64)>> {
+    /// As few places as there can be, `(start, length)`, the largest first. Fewer clusters than asked for if there are no more, or if they
+    /// would take more than `most` places.
+    pub fn take(&mut self, mut count: u64, most: usize) -> Vec<(u64, u64)> {
         let mut out = Vec::new();
-        while count > 0 {
+        while count > 0 && out.len() < most {
             if let Some(at) = self.one(count) {
                 out.push((at, count));
                 break;
@@ -126,12 +127,14 @@ impl Holes {
                 self.look();
                 continue;
             }
-            let (n, at) = self.some.pop_last()?;
+            let Some((n, at)) = self.some.pop_last() else {
+                break;
+            };
             self.mark(at, n);
             out.push((at, n));
             count -= n;
         }
-        Some(out)
+        out
     }
 }
 
@@ -150,11 +153,12 @@ mod tests {
         assert_eq!(Holes::used(&map, 33), 33 - 16);
         let mut h = Holes::new(&map, 64);
         assert_eq!(h.one(4), Some(30));
-        assert_eq!(h.take(12), Some(vec![(8, 10), (0, 2)]));
-        assert_eq!(h.take(3), None);
+        assert_eq!(h.take(12, 9), [(8, 10), (0, 2)]);
+        assert_eq!(h.take(3, 9), [(34, 1), (2, 1)]);
+        assert_eq!(h.take(3, 9), []);
+        assert_eq!(Holes::new(&map, 64).take(18, 2), [(8, 10), (30, 5)]);
         // What is past the end does not count.
-        assert_eq!(Holes::new(&map, 12).take(8), None);
-        assert_eq!(Holes::new(&map, 12).take(7), Some(vec![(8, 4), (0, 3)]));
+        assert_eq!(Holes::new(&map, 12).take(8, 9), [(8, 4), (0, 3)]);
     }
 
     #[test]
@@ -172,18 +176,17 @@ mod tests {
         let mut map = vec![0x88u8; KEPT / 2];
         map.extend([0xCC; 500]);
         let mut h = Holes::new(&map, map.len() as u64 * 8);
-        assert_eq!(h.take(3 * KEPT as u64).unwrap().len(), KEPT);
-        assert_eq!(h.take(1).unwrap().len(), 1);
-        assert_eq!(h.take(1999).unwrap().iter().map(|p| p.1).sum::<u64>(), 1999);
-        assert!(h.take(1).is_none());
+        assert_eq!(h.take(3 * KEPT as u64, usize::MAX).len(), KEPT);
+        assert_eq!(h.take(1, 9).len(), 1);
+        assert_eq!(h.take(1999, usize::MAX).iter().map(|p| p.1).sum::<u64>(), 1999);
+        assert!(h.take(1, 9).is_empty());
     }
 
     #[test]
     fn more_places_than_are_kept_at_hand() {
         let map = vec![0x55u8; KEPT];
         let mut h = Holes::new(&map, KEPT as u64 * 8);
-        let all = h.take(KEPT as u64 * 4).unwrap();
-        assert_eq!(all.len(), KEPT * 4);
-        assert!(h.take(1).is_none());
+        assert_eq!(h.take(KEPT as u64 * 4, usize::MAX).len(), KEPT * 4);
+        assert!(h.take(1, 9).is_empty());
     }
 }

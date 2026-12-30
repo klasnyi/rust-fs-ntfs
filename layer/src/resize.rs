@@ -68,6 +68,8 @@ struct Part {
     /// Which attribute of the record it is, and of what kind.
     nth: usize,
     kind: u32,
+    /// It has a name of its own: another content beside the main one.
+    named: bool,
     /// The file it belongs to.
     file: u64,
     /// In a record that continues that of the file.
@@ -235,6 +237,7 @@ fn parts_in(number: u64, r: &[u8], cluster: u64) -> Result<Vec<Part>> {
             record: number,
             nth,
             kind: a.type_code,
+            named: a.name_length != 0,
             file,
             is_more,
             whole: number == TABLE && cluster < r.len() as u64,
@@ -365,7 +368,8 @@ impl Survey {
             // The first sector tells where the table begins; it tells of the rest itself.
             TABLE if !p.is_more => self.system = self.system.max(p.first_of_table()),
             TABLE | LOG | BOOT => self.system = self.system.max(end),
-            MAP => self.own = p.runs,
+            MAP if !p.named => self.own = p.runs,
+            MAP => self.system = self.system.max(end),
             COPY => self.copy = p.runs,
             _ => {}
         }
@@ -393,9 +397,10 @@ impl Survey {
                 .into_iter()
                 .filter(|p| p.moves() && end(&p.runs) > all)
             {
-                p.room = p.room.saturating_sub(longer);
+                let room = p.room;
+                p.room = room.saturating_sub(longer);
                 let Some((steps, list)) = p.steps(&mut holes, all, self.boot.cluster_size)? else {
-                    not = Some(p);
+                    not = Some(Part { room, ..p });
                     return Ok(false);
                 };
                 count += steps.iter().flatten().map(|m| m.length).sum::<u64>();
@@ -441,14 +446,14 @@ impl Part {
             let mut from = if self.whole { lcn } else { lcn.max(all) };
             let count = lcn + r.length - from;
             let pieces = if self.whole {
-                holes.one(count).map(|at| vec![(at, count)])
+                holes.one(count).map(|at| (at, count)).into_iter().collect()
             } else {
-                holes.take(count)
+                // The list has at least 3 bytes for each of them.
+                holes.take(count, self.room / 3)
             };
-            // The list has at least 3 bytes for each of them.
-            let Some(pieces) = pieces.filter(|p| p.len() * 3 <= self.room) else {
+            if pieces.iter().map(|p| p.1).sum::<u64>() < count {
                 return Ok(None);
-            };
+            }
             for (mut to, mut count) in pieces {
                 while count > 0 {
                     let length = count.min(left);
@@ -812,19 +817,24 @@ impl<R: Raw> Volume<R> {
             let map = bitmap::locate_bitmap_io(&mut self.disk)?;
             let (_, r) = mft_io::read_mft_record_io(&mut self.disk, MAP)?;
             let parts = parts_in(MAP, &r, boot.cluster_size)?;
-            let own = parts.first().ok_or_else(|| Error::io("no map of used places"))?;
+            let own = parts
+                .iter()
+                .find(|p| !p.named)
+                .ok_or_else(|| Error::io("no map of used places"))?;
             let have = length(&own.runs);
             let need = map_bytes(clusters(&boot, target)).div_ceil(boot.cluster_size).max(have);
             let bits = bitmap::read_range_io(&mut self.disk, &map, 0, now)?;
             // On a full disk the map grows as far as it can, and then there are free places for the rest of it.
             let free = now - Holes::used(&bits, now);
-            let mut more = Holes::new(&bits, now)
-                .take(need.min(have + free) - have)
-                .ok_or_else(|| Error::no_space("the map of used places"))?;
-            // Its record has room for so many pieces, and for one more next time. A piece takes 11 bytes at most, the largest come first.
-            more.truncate(((own.room - own.list) / 12).saturating_sub(1).max(1));
+            // Its record has room for so many pieces, and for one more next time: a piece takes 11 bytes at most.
+            let most = ((own.room - own.list) / 12).saturating_sub(1).max(1);
+            let more = Holes::new(&bits, now).take(need.min(have + free) - have, most);
             let can = have + more.iter().map(|p| p.1).sum::<u64>();
-            let total = target.min(can * boot.cluster_size * 8 * boot.sectors_per_cluster);
+            let total = if can == need {
+                target
+            } else {
+                can * boot.cluster_size * 8 * boot.sectors_per_cluster
+            };
             if total <= boot.total_sectors {
                 return Err(Error::no_space("the map of used places cannot grow"));
             }
@@ -853,10 +863,9 @@ impl<R: Raw> Volume<R> {
         let boot = mft_io::read_boot_params_io(d).ok()?;
         let all = clusters(&boot, boot.total_sectors);
         // Whoever has changed the size has changed it in the copy of the first sector too. Otherwise it is damaged, and the map is right.
-        let [mut first, mut copy] = [[0; 512]; 2];
-        d.read_exact_at(0, &mut first).ok()?;
+        let mut copy = [0; 512];
         d.read_exact_at(boot.total_sectors.checked_mul(512)?, &mut copy).ok()?;
-        if first != copy {
+        if u64_at(&copy, 0x28) != boot.total_sectors {
             return None;
         }
         let bad = parts_in(BAD, &mft_io::read_mft_record_io(d, BAD).ok()?.1, boot.cluster_size).ok()?;
