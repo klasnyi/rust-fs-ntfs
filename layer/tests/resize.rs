@@ -595,3 +595,26 @@ fn the_table_of_files_is_read_to_the_end() {
     whole(&r, room.least);
     assert!(files(&r) == was);
 }
+
+#[test]
+fn a_disk_with_bad_places_or_without_a_journal_is_left_alone() {
+    let r = Ram::new(used(SIZE));
+    let mut v = r.open(true).unwrap();
+    v.disk.journal = None;
+    assert!(
+        v.resize(24 * MB, &mut |_, _| true).is_err(),
+        "nothing would finish the work after a power cut"
+    );
+    drop(v);
+    let mut d = r.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let place = bitmap::find_free_run_io(&mut d, &map, 1, 3000).unwrap().unwrap();
+    let done = fs_ntfs::bad_clusters::retire_clusters_io(&mut d, &[place]).unwrap();
+    d.commit().unwrap();
+    assert_eq!(done.retired, [place]);
+    let was = files(&r);
+    r.log();
+    assert!(r.resize(24 * MB).is_err());
+    assert!(r.log().iter().all(|w| w.1.is_empty()), "something was written");
+    assert!(files(&r) == was);
+}

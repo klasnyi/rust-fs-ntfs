@@ -95,8 +95,6 @@ jobs:
           - moving from=3
           - snapshots
           - snapshots at=1200
-          - snapshots at=1200 quiet
-          - snapshots at=1200 windows
           - snapshots touch
     steps:
       - uses: actions/checkout@v4

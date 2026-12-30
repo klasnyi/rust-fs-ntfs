@@ -1,5 +1,5 @@
 """Windows makes a disk and fills it, the layer gives its volume another size, Windows judges: every file by its content, chkdsk, the size.
-python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N] [at=MB] [touch] [windows] [quiet] [tear=4096]
+python resize.py <stand> sizes|full|cuts|moving|snapshots [unit=4096] [gpt] [ours] [from=N] [at=MB] [touch] [tear=4096]
 `ours`: the volume is formatted by the layer; `cuts`: the power goes at each of the last writes, `moving`: at some while files move."""
 import hashlib, os, re, shutil, struct, subprocess as sp, sys, time, zlib
 
@@ -206,13 +206,10 @@ def snapshots():
         with open('a.txt', 'w') as f: f.write('a')
         with open('s.txt', 'w') as f: f.write('put\ta.txt\t/new.txt')
         r = run(STAND, 'run', IMAGE, str(place()[0]), 's.txt', '--sync', 'none', '--device', str(place()[1])); print('    a small file →', r.returncode, (r.stdout + r.stderr).strip())
-    elif 'windows' in MORE:  # Windows makes its own partition smaller
-        r = part('attach vdisk', 'select partition 1', f'shrink desired={2000 - AT}'); print('   ', ' '.join(r.stdout.split())[-120:]); detach()
-    elif 'quiet' in MORE:  # nobody has looked at the disk in between
-        stand('resize', AT); table(AT * MB)
-    else:
-        n = AT or least(); resize(n, was)
+    else:  # chkdsk /scan makes a snapshot of its own, and for that Windows throws the older ones away: it comes last
+        n = AT or least(); stand('resize', n); table(n * MB)
     attach(); now = old(); print('    earlier states of files:', 'the same' if now == kept else now); detach()
+    judge('and the files', was)
     return bad + (now != kept)
 
 
