@@ -1057,6 +1057,45 @@ fn a_map_too_long_is_cut_also_where_the_copy_of_the_first_sector_differs() {
 /// Windows keeps a stream of its own beside the map, and on a large disk it may lie outside the record.
 #[test]
 fn another_stream_of_the_map_is_not_taken_for_it() {
+    // One of them lies at the end, and what lies there does not move.
+    let (r, to) = with_stream(true);
+    let room = r.open(true).unwrap().room().unwrap();
+    assert!(room.wall == Wall::System && room.least > to * 4096, "{room:?}");
+    let r = longer(r.data(), 6 * SIZE);
+    r.resize(6 * SIZE).unwrap();
+    whole(&r, 6 * SIZE);
+
+    let (r, _) = with_stream(false);
+    let mut d = r.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let mut places = (0..SIZE / 4096 - 1).rev();
+    let last = places
+        .find(|&at| bitmap::allocate_io(&mut d, &map, at, 1).is_ok())
+        .unwrap();
+    let p = parts(&mut d).into_iter().find(|p| p.record == 6).unwrap();
+    let mut b = vec![0; 4096];
+    d.read_exact_at(p.runs[0].0.unwrap() * 4096, &mut b).unwrap();
+    d.write_all_at(last * 4096, &b).unwrap();
+    mft_io::update_mft_record_io(&mut d, 6, |r| {
+        let a = attr_io::iter_attributes(r).nth(p.nth).unwrap();
+        let from = a.attr_offset + usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+        let run = data_runs::DataRun {
+            starting_vcn: 0,
+            length: 1,
+            lcn: Some(last),
+        };
+        let list = data_runs::encode_runs(&[run]).unwrap();
+        r[from..from + list.len()].copy_from_slice(&list);
+        Ok(())
+    })
+    .unwrap();
+    d.commit().unwrap();
+    let room = r.open(true).unwrap().room().unwrap();
+    assert!(room.least > last * 4096, "{room:?} {last}");
+}
+
+/// `last`: the stream lies at the end of the disk, otherwise at the beginning. Gives its place.
+fn with_stream(last: bool) -> (Ram, u64) {
     let r = Ram::new(used(SIZE));
     let mut v = r.open(true).unwrap();
     let id = v.create(ROOT, "временный", false).unwrap();
@@ -1065,7 +1104,7 @@ fn another_stream_of_the_map_is_not_taken_for_it() {
     let mut d = r.disk();
     let record = id & 0xffff_ffff_ffff;
     let p = parts(&mut d).into_iter().find(|p| p.record == record).unwrap();
-    let to = relocate(&r, &p, 0, true);
+    let to = relocate(&r, &p, 0, last);
     let (_, bytes) = mft_io::read_mft_record_io(&mut r.disk(), record).unwrap();
     let a = attr_io::iter_attributes(&bytes).nth(p.nth).unwrap();
     let stream = bytes[a.attr_offset..a.attr_offset + a.attr_length].to_vec();
@@ -1079,9 +1118,5 @@ fn another_stream_of_the_map_is_not_taken_for_it() {
     mft_io::update_mft_record_io(&mut d, 6, |r| attr_resize::insert_attribute_sorted(r, &stream)).unwrap();
     d.commit().unwrap();
     whole(&r, SIZE);
-    let room = r.open(true).unwrap().room().unwrap();
-    assert!(room.wall == Wall::System && room.least > to * 4096, "{room:?}");
-    let r = longer(r.data(), 6 * SIZE);
-    r.resize(6 * SIZE).unwrap();
-    whole(&r, 6 * SIZE);
+    (r, to)
 }
