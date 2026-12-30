@@ -24,6 +24,7 @@ mod states;
 
 use fs_ntfs::write::FileTimes;
 use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::resize::Resized;
 use ntfs_layer::volume::{Volume, ROOT};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -450,7 +451,7 @@ fn main() {
         }
         // `part`: the length of the partition, `size`: the one the volume has to get.
         ["room", image, offset, part] => volume_in(image, offset, part, u64::MAX).and_then(|mut v| {
-            let r = v.room().map_err(|e| e.to_string())?;
+            let r = v.room(0).map_err(|e| e.to_string())?;
             println!("least {} now {} wall {:?}", r.least, r.now, r.wall);
             v.close().map(|()| 0).map_err(|e| e.to_string())
         }),
@@ -462,7 +463,10 @@ fn main() {
                 let t = Instant::now();
                 let done = v.resize(size.parse().unwrap(), &mut |_, _| true);
                 v.close().map_err(|e| format!("not closed: {e}"))?;
-                let moved = done.map_err(|e| e.to_string())?.expect("nobody stops it").moved >> 20;
+                let Resized::Done(moved) = done.map_err(|e| e.to_string())? else {
+                    return Err("a file cannot be read".into());
+                };
+                let moved = moved >> 20;
                 let (time, writes) = (t.elapsed().as_secs_f64(), v.disk.raw.writes);
                 println!("{moved} MB moved, {writes} writes, {time:.1} s");
                 Ok(0)

@@ -579,7 +579,7 @@ fn a_damaged_disk_gets_another_size_with_its_files_or_not_at_all() {
         let all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<String> {
             let was = files(&ram).ok()?;
             let mut v = Volume::open(ram.disk(), true).ok()?;
-            let least = v.room().map(|r| r.least);
+            let least = v.room(0).map(|r| r.least);
             let size = if larger {
                 old * (1 + dice.next() % 2) + (dice.next() % old) / 4096 * 4096
             } else {

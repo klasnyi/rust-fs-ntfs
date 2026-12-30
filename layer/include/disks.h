@@ -65,14 +65,15 @@ int disks_remove_ntfs(void *volume, uint64_t folder, const char *name, char *mes
 /// new one is in its place.
 int disks_move_ntfs(void *volume, uint64_t folder, const char *name, uint64_t to, const char *new_name, bool replace,
                     char *message, size_t room);
-/// How long the partition of the volume has to be at least, how long the volume thinks it is, and how long it may be at most, by its blocks;
+/// How long the partition of the volume has to be at least, no less than `wanted`: `least` is `wanted` if that very size can be made; how long the volume thinks it is, and how long it may be at most, by its blocks;
 /// a partition may be longer. `wall`: what
 /// does not let it be smaller, 1 the files, 2 what Windows keeps for the disk itself, 3 its earlier states of files. EPERM: the disk is not
 /// one to be changed so, and `message` says why.
-int disks_room_ntfs(void *volume, uint64_t *least, uint64_t *now, uint64_t *most, int *wall, char *message, size_t room);
+int disks_room_ntfs(void *volume, uint64_t wanted, uint64_t *least, uint64_t *now, uint64_t *most, int *wall, char *message, size_t room);
 
 /// The volume gets the size of a partition of `size` bytes; the disk has been opened with a partition at least as long, now and then.
-/// The files stay. `told` hears how many bytes of how many have moved, and stops the work with `false`: ECANCELED, and the size is what it was. ENOSPC: the files do
+/// The files stay. `told` hears how many bytes of how many have moved, and stops the work with `false`: ECANCELED, and the size is what it was. EBADMSG: the same, because
+/// a file cannot be read, and `message` is its path. EILSEQ: the disk does not keep what is written, and the size is what it was. ENOSPC: the files do
 /// not fit. After any error the volume is as long as it was, as it should be or, on a nearly full disk that grows, something between, and every file is whole.
 int disks_resize_ntfs(void *volume, uint64_t size, void *context, bool (*told)(void *context, uint64_t done, uint64_t all),
                       char *message, size_t room);

@@ -146,6 +146,7 @@ impl<R: Raw> Disk<R> {
             b.resize(n, 0);
             self.raw.read(at, &mut b)?;
             if sum(&b) != right {
+                self.spoiled = true;
                 return Err(format!("the disk does not keep what was written at {at}"));
             }
         }

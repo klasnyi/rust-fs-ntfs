@@ -79,11 +79,14 @@ impl Ram {
         Volume::open(self.disk(), writable).map_err(|e| e.to_string())
     }
     /// Opens it, gives it the size and closes it.
-    fn resize(&self, size: u64) -> Result<Resized, String> {
+    fn resize(&self, size: u64) -> Result<(), String> {
         let mut v = self.open(true)?;
         let done = v.resize(size, &mut |_, _| true).map_err(|e| e.to_string());
         v.close().map_err(|e| e.to_string())?;
-        done.map(|d| d.expect("nobody has stopped it"))
+        match done? {
+            Resized::Done(_) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
     }
 }
 
@@ -208,6 +211,21 @@ fn parts(d: &mut Disk<Ram>) -> Vec<Part> {
     out
 }
 
+/// Another list of places in the attribute.
+fn set_runs(d: &mut Disk<Ram>, record: u64, nth: usize, runs: &[data_runs::DataRun]) {
+    mft_io::update_mft_record_io(d, record, |r| {
+        let a = attr_io::iter_attributes(r).nth(nth).unwrap();
+        let head = usize::from(a.non_resident_mapping_pairs_offset.unwrap());
+        let mut new = r[a.attr_offset..a.attr_offset + head].to_vec();
+        new.extend(data_runs::encode_runs(runs).unwrap());
+        new.resize(new.len().next_multiple_of(8), 0);
+        let n = new.len() as u32;
+        new[4..8].copy_from_slice(&n.to_le_bytes());
+        attr_resize::replace_attribute(r, a.attr_offset, &new)
+    })
+    .unwrap();
+}
+
 /// Everything the part tells of goes to one free place, the first or the last one after `from`. Gives the place.
 fn relocate(r: &Ram, p: &Part, from: u64, last: bool) -> u64 {
     let mut d = r.disk();
@@ -225,22 +243,12 @@ fn relocate(r: &Ram, p: &Part, from: u64, last: bool) -> u64 {
         d.write_all_at(at * 4096, &b).unwrap();
         at += n;
     }
-    mft_io::update_mft_record_io(&mut d, p.record, |r| {
-        let a = attr_io::iter_attributes(r).nth(p.nth).unwrap();
-        let head = usize::from(a.non_resident_mapping_pairs_offset.unwrap());
-        let mut new = r[a.attr_offset..a.attr_offset + head].to_vec();
-        let run = data_runs::DataRun {
-            starting_vcn: 0,
-            length: len,
-            lcn: Some(to),
-        };
-        new.extend(data_runs::encode_runs(&[run]).unwrap());
-        new.resize(new.len().next_multiple_of(8), 0);
-        let n = new.len() as u32;
-        new[4..8].copy_from_slice(&n.to_le_bytes());
-        attr_resize::replace_attribute(r, a.attr_offset, &new)
-    })
-    .unwrap();
+    let run = data_runs::DataRun {
+        starting_vcn: 0,
+        length: len,
+        lcn: Some(to),
+    };
+    set_runs(&mut d, p.record, p.nth, &[run]);
     for (from, n) in p.runs.iter().map(|r| (r.0.unwrap(), r.1)) {
         bitmap::free_io(&mut d, &map, from, n).unwrap();
     }
@@ -331,13 +339,12 @@ fn smaller_and_larger_again() {
     let was = files(&r);
     assert!(was.len() > 400);
     whole(&r, SIZE);
-    let least = r.open(true).unwrap().room().unwrap().least;
+    let least = r.open(true).unwrap().room(0).unwrap().least;
     assert!(least < SIZE * 3 / 4, "least {least}");
     for size in [SIZE - MB, 28 * MB, least, SIZE, least + MB, SIZE - 3 * MB] {
-        let done = r.resize(size).unwrap();
+        r.resize(size).unwrap();
         whole(&r, size);
         assert!(files(&r) == was, "{} MB", size / MB);
-        assert_eq!(done.size, size);
     }
     let r = longer(r.data(), 5 * SIZE);
     r.resize(5 * SIZE).unwrap();
@@ -398,6 +405,17 @@ fn cut(start: &[u8], size: u64, was: &BTreeMap<String, Vec<u8>>, old: u64) {
                     let mut cut = disk.clone();
                     cut[at..at + torn].copy_from_slice(&bytes[..torn]);
                     after_a_cut(cut, n, size, was, old);
+                    // Between two barriers a disk writes in any order: some of the last ones are there, some before them are not.
+                    if let Some(b) = log[..n].iter().rposition(|w| w.1.is_empty()).filter(|&b| b + 2 < n) {
+                        let mut some = start.to_vec();
+                        let dice = noise(n as u64, n - b);
+                        for (i, (at, bytes)) in log[..n].iter().enumerate() {
+                            if i < b || dice[i - b] & 1 == 0 {
+                                some[*at as usize..*at as usize + bytes.len()].copy_from_slice(bytes);
+                            }
+                        }
+                        after_a_cut(some, n, size, was, old);
+                    }
                 }
             });
         }
@@ -464,7 +482,7 @@ fn the_copy_of_the_table_moves_wherever_the_power_goes() {
     v.close().unwrap();
     let was = files(&r);
     let start = r.data();
-    let size = r.open(true).unwrap().room().unwrap().least;
+    let size = r.open(true).unwrap().room(0).unwrap().least;
     assert!(size < SIZE / 2, "{size}");
     cut(&start, size, &was, SIZE);
 }
@@ -486,7 +504,7 @@ fn large_blocks_wherever_the_power_goes() {
     v.close().unwrap();
     let was = files(&r);
     let start = r.data();
-    let size = r.open(true).unwrap().room().unwrap().least;
+    let size = r.open(true).unwrap().room(0).unwrap().least;
     assert!(size < LONG / 2, "{size}");
     cut(&start, size, &was, LONG);
     cut(&longer(start, 2 * LONG).data(), 2 * LONG, &was, LONG);
@@ -495,7 +513,7 @@ fn large_blocks_wherever_the_power_goes() {
 #[test]
 fn a_size_that_does_not_fit_changes_nothing() {
     let r = Ram::new(used(SIZE));
-    let least = r.open(true).unwrap().room().unwrap().least;
+    let least = r.open(true).unwrap().room(0).unwrap().least;
     r.log();
     assert!(least > 16 * MB);
     for size in [12 * MB, MB, 0] {
@@ -535,25 +553,36 @@ fn a_disk_that_does_not_keep_what_it_is_given_loses_no_file() {
     };
     let target = log.iter().find(|w| w.1.len() >= 65_536).unwrap().0;
     r.0.lock().unwrap().spoils = Some(target..target + 1);
-    let e = r.resize(19 * MB).unwrap_err();
+    let mut v = r.open(true).unwrap();
+    assert_eq!(v.resize(19 * MB, &mut |_, _| true).unwrap(), Resized::Spoiled);
+    assert!(v.close().is_err(), "it is not closed as if all were well");
     r.0.lock().unwrap().spoils = None;
-    assert!(files(&r) == was, "{e}");
+    assert!(files(&r) == was);
 }
 
 #[test]
-fn a_place_that_cannot_be_read_stops_it_and_every_other_file_is_whole() {
+fn a_place_that_cannot_be_read_stops_it_and_the_file_is_named() {
     let r = Ram::new(used(SIZE));
     let was = files(&r);
     let mut d = r.disk();
     let far = parts(&mut d)
         .into_iter()
         .filter(|p| p.record > 24 && p.kind == AttrType::Data as u32);
-    let at = far.filter_map(|p| p.runs[0].0).max().unwrap() * 4096 + 100;
-    r.0.lock().unwrap().unreadable = Some(at);
-    assert!(r.resize(19 * MB).is_err());
-    r.0.lock().unwrap().unreadable = None;
+    let p = far.max_by_key(|p| p.runs[0].0).unwrap();
+    r.0.lock().unwrap().unreadable = Some(p.runs[0].0.unwrap() * 4096 + 100);
     let mut v = r.open(true).unwrap();
+    let Resized::Unread(path) = v.resize(19 * MB, &mut |_, _| true).unwrap() else {
+        panic!("nobody has seen that a file cannot be read");
+    };
     v.close().unwrap();
+    r.0.lock().unwrap().unreadable = None;
+    let mut id = ROOT;
+    let mut v = r.open(false).unwrap();
+    for name in path[1..].split('/') {
+        v.list(id).unwrap();
+        id = v.find(id, name).unwrap();
+    }
+    assert_eq!(id & 0xffff_ffff_ffff, p.record, "{path}");
     whole(&r, SIZE);
     assert!(files(&r) == was);
 }
@@ -568,7 +597,7 @@ fn stopped_by_the_person_it_keeps_the_size_and_the_files() {
         told.push((done, all));
         done < all / 2
     });
-    assert!(stopped.unwrap().is_none());
+    assert_eq!(stopped.unwrap(), Resized::Stopped);
     let &(done, all) = told.last().unwrap();
     assert!(
         done >= all / 2 && done < all,
@@ -576,7 +605,7 @@ fn stopped_by_the_person_it_keeps_the_size_and_the_files() {
     );
     // Also when there is nothing to move, or everything has moved.
     let last = v.resize(SIZE - MB, &mut |done, all| done < all).unwrap();
-    assert!(last.is_none());
+    assert_eq!(last, Resized::Stopped);
     v.close().unwrap();
     assert!(
         told.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1),
@@ -616,7 +645,7 @@ fn what_windows_keeps_of_earlier_states_stays_in_its_place() {
     let p = parts(&mut r.disk()).into_iter().find(|p| p.record == record).unwrap();
     let (to, len) = (relocate(&r, &p, 0, true), p.runs[0].1);
     whole(&r, SIZE);
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     assert_eq!(room.wall, Wall::Snapshots);
     assert!(
         room.least > (to + len) * 4096 && room.least <= (to + len) * 4096 + 2 * MB,
@@ -648,7 +677,7 @@ fn earlier_states_are_known_by_a_name_in_another_record() {
     })
     .unwrap();
     d.commit().unwrap();
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     assert!(room.wall == Wall::Snapshots && room.least > end * 4096, "{room:?}");
 }
 
@@ -666,7 +695,7 @@ fn the_table_of_files_is_read_to_the_end() {
     v.write(id, 0, b"x").unwrap();
     v.close().unwrap();
     let was = files(&r);
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     assert!(room.least > 19 * MB && room.least < 28 * MB, "{}", room.least);
     r.resize(room.least).unwrap();
     whole(&r, room.least);
@@ -678,7 +707,7 @@ fn a_disk_with_bad_places_or_without_a_journal_is_left_alone() {
     let r = Ram::new(used(SIZE));
     let mut v = r.open(true).unwrap();
     v.disk.journal = None;
-    assert!(v.room().is_err(), "it has to be known before the table is changed");
+    assert!(v.room(0).is_err(), "it has to be known before the table is changed");
     assert!(
         v.resize(24 * MB, &mut |_, _| true).is_err(),
         "nothing would finish the work after a power cut"
@@ -708,7 +737,7 @@ fn a_record_that_cannot_be_read_stops_it() {
     let boot = mft_io::read_boot_params_io(&mut d).unwrap();
     let at = mft_io::mft_record_offset_io(&mut d, &boot, record).unwrap() as usize;
     r.0.lock().unwrap().data[at..at + 4].copy_from_slice(b"BAAD");
-    assert!(r.open(true).unwrap().room().is_err());
+    assert!(r.open(true).unwrap().room(0).is_err());
     r.log();
     assert!(r.resize(24 * MB).is_err(), "nobody knows where that file lies");
     assert!(r.log().iter().all(|w| w.1.is_empty()), "something was written");
@@ -763,7 +792,7 @@ fn the_beginning_of_the_table_does_not_move() {
     bitmap::free_io(&mut d, &map, from, len).unwrap();
     d.commit().unwrap();
     whole(&r, SIZE);
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     let end = (to + len) * 4096;
     assert!(
         room.wall == Wall::System && room.least > end && room.least <= end + 2 * MB,
@@ -861,7 +890,7 @@ fn a_damaged_disk_does_not_grow_over_a_file() {
 #[test]
 fn a_volume_does_not_get_more_blocks_than_windows_takes() {
     let r = Ram::new(used(SIZE));
-    let most = r.open(true).unwrap().room().unwrap().most;
+    let most = r.open(true).unwrap().room(0).unwrap().most;
     assert_eq!(most, (4096 << 32) - 4096 + 512);
     let mut long = Volume::open(Disk::new(r.clone(), 2 * most - 1024, 512).unwrap(), true).unwrap();
     r.log();
@@ -889,7 +918,7 @@ fn a_disk_with_only_small_free_places_grows() {
     let long = Long(r.clone(), Arc::default());
     let mut v = Volume::open(Disk::new(long, 400 * 128 * MB, 512).unwrap(), true).unwrap();
     for size in [400 * 128 * MB, SIZE] {
-        v.resize(size, &mut |_, _| true).unwrap().unwrap();
+        assert_eq!(v.resize(size, &mut |_, _| true).unwrap(), Resized::Done(0));
         assert_eq!(v.info().unwrap().total, size - 4096);
     }
     v.close().unwrap();
@@ -938,7 +967,8 @@ fn both_lists_of_one_file_find_room_in_its_record_or_nothing_moves() {
     let far = SIZE / 4096 - 1200;
     let start = r.data();
     let mut moved = 0;
-    for gap in [2, 3, 5, 9] {
+    // So many free places in a row out of so many.
+    for (some, gap) in [(1, 2), (1, 3), (2, 5), (8, 16)] {
         let r = Ram::new(start.clone());
         for p in parts(&mut r.disk())
             .into_iter()
@@ -946,7 +976,7 @@ fn both_lists_of_one_file_find_room_in_its_record_or_nothing_moves() {
         {
             relocate(&r, &p, far, false);
         }
-        take_all_but(&r, |c| c > far || c % gap == 0);
+        take_all_but(&r, |c| c > far || c % gap < some);
         r.log();
         match r.resize(far * 4096) {
             Ok(_) => moved += 1,
@@ -957,7 +987,10 @@ fn both_lists_of_one_file_find_room_in_its_record_or_nothing_moves() {
         }
         assert!(files(&r) == was);
     }
-    println!("{moved} of 4 fit");
+    assert!(
+        (1..4).contains(&moved),
+        "{moved} of 4 fit, one of the two ways is not tried"
+    );
 }
 
 #[test]
@@ -1059,7 +1092,7 @@ fn a_map_too_long_is_cut_also_where_the_copy_of_the_first_sector_differs() {
 fn another_stream_of_the_map_is_not_taken_for_it() {
     // One of them lies at the end, and what lies there does not move.
     let (r, to) = with_stream(true);
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     assert!(room.wall == Wall::System && room.least > to * 4096, "{room:?}");
     let r = longer(r.data(), 6 * SIZE);
     r.resize(6 * SIZE).unwrap();
@@ -1090,8 +1123,59 @@ fn another_stream_of_the_map_is_not_taken_for_it() {
     })
     .unwrap();
     d.commit().unwrap();
-    let room = r.open(true).unwrap().room().unwrap();
+    let room = r.open(true).unwrap().room(0).unwrap();
     assert!(room.least > last * 4096, "{room:?} {last}");
+}
+
+/// The second piece of the map lies far: a small volume does not need it, a larger one does.
+#[test]
+fn not_every_size_above_the_smallest_can_be_made() {
+    let r = longer(used(SIZE), 12 * SIZE);
+    r.resize(12 * SIZE).unwrap();
+    let mut d = r.disk();
+    let p = parts(&mut d).into_iter().find(|p| p.record == 6).unwrap();
+    let last = p.runs.last().unwrap().0.unwrap() + p.runs.last().unwrap().1 - 1;
+    // The last block of the map goes to the end of the disk.
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let to = 12 * SIZE / 4096 - 300;
+    bitmap::allocate_io(&mut d, &map, to, 1).unwrap();
+    let mut b = vec![0; 4096];
+    d.read_exact_at(last * 4096, &mut b).unwrap();
+    d.write_all_at(to * 4096, &b).unwrap();
+    let mut runs: Vec<data_runs::DataRun> = Vec::new();
+    for (lcn, length) in p.runs {
+        let starting_vcn = runs.last().map_or(0, |r| r.starting_vcn + r.length);
+        runs.push(data_runs::DataRun {
+            starting_vcn,
+            length,
+            lcn,
+        });
+    }
+    let l = runs.last_mut().unwrap();
+    l.length -= 1;
+    let vcn = l.starting_vcn + l.length;
+    runs.retain(|r| r.length > 0);
+    runs.push(data_runs::DataRun {
+        starting_vcn: vcn,
+        length: 1,
+        lcn: Some(to),
+    });
+    set_runs(&mut d, 6, p.nth, &runs);
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    bitmap::free_io(&mut d, &map, last, 1).unwrap();
+    d.commit().unwrap();
+    whole(&r, 12 * SIZE);
+    let least = r.open(true).unwrap().room(0).unwrap().least;
+    assert!(least < 2 * SIZE);
+    let wanted = 11 * SIZE;
+    let room = r.open(true).unwrap().room(wanted).unwrap();
+    assert!(room.least > to * 4096 && room.wall == Wall::System, "{room:?}");
+    refused_untouched(&r, wanted, "the map would lie past the end");
+    for size in [room.least, least] {
+        assert_eq!(r.open(true).unwrap().room(size).unwrap().least, size);
+        r.resize(size).unwrap();
+        whole(&r, size);
+    }
 }
 
 /// `last`: the stream lies at the end of the disk, otherwise at the beginning. Gives its place.
@@ -1119,4 +1203,37 @@ fn with_stream(last: bool) -> (Ram, u64) {
     d.commit().unwrap();
     whole(&r, SIZE);
     (r, to)
+}
+
+/// The first sector is damaged and leads to a file instead of the copy of the table: that place is not given back.
+#[test]
+fn a_wrong_way_to_the_copy_of_the_table_frees_nothing() {
+    let r = Ram::new(used(SIZE));
+    let (_, _, runs) = far_file(&r);
+    let place = runs[0].0.unwrap();
+    for sector in [0, SIZE as usize - 512] {
+        r.0.lock().unwrap().data[sector + 0x38..sector + 0x40].copy_from_slice(&place.to_le_bytes());
+    }
+    let mut v = r.open(true).unwrap();
+    assert!(v.room(0).is_err(), "it has to be known before the first change");
+    v.close().unwrap();
+    let mut d = r.disk();
+    let map = bitmap::locate_bitmap_io(&mut d).unwrap();
+    let bits = bitmap::read_range_io(&mut d, &map, place, 1).unwrap();
+    assert_eq!(bits[0] >> (place % 8) & 1, 1, "the place of a file is free");
+}
+
+#[test]
+fn a_map_told_of_in_two_records_stops_it() {
+    let r = Ram::new(used(SIZE));
+    let (record, _, _) = far_file(&r);
+    let mut d = r.disk();
+    mft_io::update_mft_record_io(&mut d, record, |r| {
+        r[0x20..0x28].copy_from_slice(&(6u64 << 48 | 6).to_le_bytes());
+        Ok(())
+    })
+    .unwrap();
+    d.commit().unwrap();
+    let r = longer(r.data(), 6 * SIZE);
+    refused_untouched(&r, 6 * SIZE, "nobody knows how long the map is");
 }

@@ -207,7 +207,7 @@ fn owners_io<T: BlockIo + ?Sized>(
 
 /// The path of record `record_number` from the root, through each
 /// `$FILE_NAME`'s parent.
-fn path_of_io<T: BlockIo + ?Sized>(io: &mut T, record_number: u64) -> Result<String, Error> {
+pub fn path_of_io<T: BlockIo + ?Sized>(io: &mut T, record_number: u64) -> Result<String, Error> {
     let mut names = Vec::new();
     let mut current = record_number;
     while current != ROOT_RECORD {

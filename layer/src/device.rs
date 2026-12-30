@@ -10,6 +10,8 @@ use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 
+mod resize;
+
 struct Device {
     file: ManuallyDrop<File>,
     /// Where the partition starts, when the whole disk is open.
@@ -346,52 +348,6 @@ pub unsafe extern "C" fn disks_free_ntfs(
         *free = v.info()?.free;
         Ok(())
     })
-}
-
-/// How small the volume may become and how large it is, lengths of its partition; `wall`: a `Wall`.
-///
-/// # Safety
-/// There is room for all the numbers.
-#[no_mangle]
-pub unsafe extern "C" fn disks_room_ntfs(
-    volume: *mut c_void,
-    least: *mut u64,
-    now: *mut u64,
-    most: *mut u64,
-    wall: *mut c_int,
-    message: *mut c_char,
-    room: usize,
-) -> c_int {
-    on(volume, message, room, |v| {
-        let r = v.room()?;
-        (*least, *now, *most, *wall) = (r.least, r.now, r.most, r.wall as c_int);
-        Ok(())
-    })
-}
-
-/// See `Volume::resize`. ECANCELED if `told` has stopped it.
-///
-/// # Safety
-/// `told` takes `context`.
-#[no_mangle]
-pub unsafe extern "C" fn disks_resize_ntfs(
-    volume: *mut c_void,
-    size: u64,
-    context: *mut c_void,
-    told: extern "C" fn(*mut c_void, u64, u64) -> bool,
-    message: *mut c_char,
-    room: usize,
-) -> c_int {
-    let mut stopped = false;
-    let done = on(volume, message, room, |v| {
-        stopped = v.resize(size, &mut |done, all| told(context, done, all))?.is_none();
-        Ok(())
-    });
-    if stopped {
-        libc::ECANCELED
-    } else {
-        done
-    }
 }
 
 /// # Safety
