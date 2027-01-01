@@ -148,13 +148,18 @@ fn sum(b: &mut [u8]) {
 
 /// A hundred files on the disk, and it is locked. Windows keeps its own in files as well, so nobody takes their place.
 fn start(method: u16) -> (Vec<u8>, [u64; 4]) {
+    start_with(method, 16)
+}
+
+/// `first`: so many sectors of the volume lie elsewhere. More than 16: something for an older Windows is seen in their place.
+fn start_with(method: u16, first: usize) -> (Vec<u8>, [u64; 4]) {
     let plain = Ram::new(vec![0; SIZE as usize], None);
     format(plain.clone(), SIZE, 512, "").unwrap();
     let mut v = open(&plain).unwrap();
     let hidden = v.create(ROOT, "System Volume Information", true).unwrap();
     let places = [0, 1, 2, 3].map(|i| {
         let id = v.create(hidden, &format!("FVE2.{i}"), false).unwrap();
-        v.write(id, 0, &vec![1; if i == 3 { 8 << 10 } else { 64 << 10 }])
+        v.write(id, 0, &vec![1; if i == 3 { first << 9 } else { 64 << 10 }])
             .unwrap();
         v.sync().unwrap();
         let record = id & 0xFFFF_FFFF_FFFF;
@@ -187,7 +192,7 @@ fn start(method: u16) -> (Vec<u8>, [u64; 4]) {
     put(0, b"-FVE-FS-");
     put(8, &[size as u16 / 16, 2, 4, 4].map(u16::to_le_bytes).concat());
     put(16, &SIZE.to_le_bytes());
-    put(28, &16u32.to_le_bytes());
+    put(28, &(first as u32).to_le_bytes());
     put(32, &places.map(u64::to_le_bytes).concat());
     put(64, &[48 + all.len() as u32, 1, 48].map(u32::to_le_bytes).concat());
     put(100, &method.to_le_bytes());
@@ -197,10 +202,14 @@ fn start(method: u16) -> (Vec<u8>, [u64; 4]) {
 
     let mut raw = vec![0xEE; SIZE as usize];
     raw[..512].fill(0);
-    raw[3..11].copy_from_slice(b"-FVE-FS-");
+    let told = if first == 16 { 176 } else { 440 };
+    raw[3..11].copy_from_slice(if first == 16 { b"-FVE-FS-" } else { b"MSWIN4.1" });
+    if first > 16 {
+        raw[424..440].copy_from_slice(&0x01d0_e339_a3f6_9983_4ad8_2e29_4967_d63b_u128.to_le_bytes());
+    }
     raw[11..13].copy_from_slice(&512u16.to_le_bytes());
     for (i, at) in places[..3].iter().enumerate() {
-        raw[176 + i * 8..][..8].copy_from_slice(&at.to_le_bytes());
+        raw[told + i * 8..][..8].copy_from_slice(&at.to_le_bytes());
         raw[*at as usize..][..b.len()].copy_from_slice(&b);
     }
     let lock = unlock(&raw, SECRET).unwrap();
@@ -368,6 +377,25 @@ fn the_secret_opens_it_and_nothing_else_does() {
     ] {
         assert_eq!(unlock(&data, s).err(), Some(Why::Secret), "{s}");
     }
+}
+
+/// A flash drive Windows has locked so that an older one sees a sound FAT32 with a program on it.
+#[test]
+fn a_disk_that_looks_like_another_one_is_opened() {
+    let (before, places) = start_with(0x8002, 1000);
+    let r = locked(&before);
+    assert_eq!(r.lock.as_ref().unwrap().own[3], (places[3], places[3] + 512_000));
+    work(&r).unwrap();
+    let now = r.data();
+    assert!(now[..512_000] == before[..512_000], "what an older Windows sees");
+    is_kept(&before, &now, places);
+    let mut plain = before.clone();
+    plain[430] ^= 1;
+    assert_eq!(
+        unlock(&plain, SECRET).err(),
+        Some(Why::Plain),
+        "a FAT32 and nothing else"
+    );
 }
 
 #[test]

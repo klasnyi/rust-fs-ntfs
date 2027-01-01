@@ -27,6 +27,8 @@ pub enum Why {
 /// A copy of the records takes so much of the disk.
 const RECORDS: usize = 64 << 10;
 const SIGN: &[u8] = b"-FVE-FS-";
+/// By this a disk is known whose first sectors look like a sound FAT32: an older Windows finds a program there that reads the disk.
+const MARK: [u8; 16] = *b"\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01";
 
 pub struct Lock {
     sector: usize,
@@ -174,15 +176,17 @@ impl Lock {
         let step = sector as usize;
         let mut boot = vec![0; step.max(512)];
         read(0, &mut boot).map_err(Why::Disk)?;
-        if &boot[3..11] != SIGN {
-            return Err(Why::Plain);
-        }
+        let told = match () {
+            _ if &boot[3..11] == SIGN => 176,
+            _ if boot[424..440] == MARK => 440,
+            _ => return Err(Why::Plain),
+        };
         // exFAT keeps zero there.
         if ![0, sector.into()].contains(&number::<2>(&boot, 11)) {
             return Err(Why::Unknown);
         }
         let inside = |at: u64, len: u64| at % sector as u64 == 0 && at.checked_add(len).is_some_and(|e| e <= size);
-        let places = [176, 184, 192].map(|at| number::<8>(&boot, at));
+        let places = [told, told + 8, told + 16].map(|at| number::<8>(&boot, at));
         let mut copies = vec![];
         for at in places.into_iter().filter(|at| inside(*at, RECORDS as u64)) {
             let mut b = vec![0; RECORDS];
