@@ -104,7 +104,7 @@ fn log_places<R: Raw>(disk: &mut Disk<R>) -> Result<Option<Vec<(u64, u64)>>> {
 /// be read is not its end.
 fn log_to_read<R: Raw>(disk: &mut Disk<R>) -> Result<LogfileState> {
     let Some(places) = log_places(disk)? else {
-        return Ok(fsck::logfile_state_io(disk)?);
+        return fsck::logfile_state_io(disk);
     };
     let end: u64 = places.iter().map(|p| p.1).sum();
     let mut read = |from: u64, len: usize| {

@@ -322,7 +322,9 @@ fn a_look_tells_what_another_driver_may_hide() {
     v.set_attribute(file, "Zone.Identifier", Some(b"internet")).unwrap();
     // The same letter in two forms: for macOS one name, on the disk two files.
     let forms = ["\u{439}.txt", "\u{438}\u{306}.txt"];
-    forms.map(|n| v.create(ROOT, n, false).unwrap());
+    for n in forms {
+        v.create(ROOT, n, false).unwrap();
+    }
     let mut v = again(v, &r);
     let mut look = |folder| {
         let mut all = vec![];

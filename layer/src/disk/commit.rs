@@ -195,4 +195,42 @@ impl<R: Raw> Disk<R> {
         }
         Ok(())
     }
+
+    /// Content goes to the disk at once: nothing leads to it yet, or it is the file's own place.
+    pub(super) fn write_content(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
+        self.write_disk(at, data)?;
+        self.unordered = true;
+        let old: Vec<u64> = self
+            .waiting
+            .range(at..at + data.len() as u64)
+            .map(|(&k, _)| k)
+            .collect();
+        old.into_iter().for_each(|k| self.wait(k, None));
+        Ok(())
+    }
+
+    /// One long operation must not fill the memory with content.
+    pub(super) fn spill_content(&mut self) -> Result<(), String> {
+        let all: Vec<(u64, Vec<u8>)> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| w.step == Step::Content)
+            .map(|(&at, w)| (at, w.data.clone()))
+            .collect();
+        let mut run: (u64, Vec<u8>) = (0, Vec::new());
+        for (at, data) in all {
+            if at != run.0 + run.1.len() as u64 || run.1.len() >= WRITE_LIMIT {
+                if !run.1.is_empty() {
+                    self.write_content(run.0, &run.1)?;
+                }
+                run = (at, Vec::new());
+            }
+            run.1.extend_from_slice(&data);
+        }
+        if run.1.is_empty() {
+            Ok(())
+        } else {
+            self.write_content(run.0, &run.1)
+        }
+    }
 }

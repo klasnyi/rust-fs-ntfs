@@ -229,7 +229,7 @@ impl Lock {
 
         let password: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let ways = [
-            (0x0800, recovery(secret).map(|k| Sha256::digest(k))),
+            (0x0800, recovery(secret).map(Sha256::digest)),
             (0x2000, Some(Sha256::digest(Sha256::digest(password)))),
         ];
         let opened = || {

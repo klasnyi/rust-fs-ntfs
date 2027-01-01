@@ -68,12 +68,9 @@ impl Shape {
             {
                 return None;
             }
-            let (all, length) = match (n(19, 2), n(22, 2)) {
-                (small, short) => (
-                    if small != 0 { small } else { n(32, 4) },
-                    if short != 0 { short } else { n(36, 4) },
-                ),
-            };
+            let (small, short) = (n(19, 2), n(22, 2));
+            let all = if small != 0 { small } else { n(32, 4) };
+            let length = if short != 0 { short } else { n(36, 4) };
             let is_32 = n(22, 2) == 0;
             let root = n(14, 2) + fats * length;
             let first = root + (n(17, 2) * 32).div_ceil(sector);

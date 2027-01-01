@@ -316,10 +316,7 @@ impl<R: Raw> Volume<R> {
                 let (boot, r) = mft_io::read_mft_record_io(d, at)?;
                 if let Ok((_, start)) = place(&r) {
                     // What is listed, names in their order, and how long the blocks will be when it grows.
-                    let head = [0x30, 1, boot.index_block_size]
-                        .map(|n| n as u32)
-                        .map(u32::to_le_bytes)
-                        .concat();
+                    let head = [0x30, 1, boot.index_block_size].map(u32::to_le_bytes).concat();
                     if r.get(start..start + 12) != Some(&head[..]) {
                         return Err(Error::io("the list of the folder is damaged"));
                     }

@@ -127,9 +127,6 @@ macro_rules! device {
 }
 device!(fs_core);
 
-fn fresh(format: Format) -> Ram {
-    fresh_with(format, 4096)
-}
 fn fresh_with(format: Format, cluster: u32) -> Ram {
     let ram = Ram::of(vec![0; format.size() as usize]);
     match format {
