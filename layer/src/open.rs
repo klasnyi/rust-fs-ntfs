@@ -153,6 +153,8 @@ pub enum OnlyRead {
     Damaged = 3,
     /// One sector holds blocks of several files.
     SmallBlocks = 4,
+    /// The copies of what BitLocker keeps on the disk differ.
+    LockDamaged = 5,
 }
 
 /// Windows has the log open, but all it had to do is done. The disk was taken out while nothing went on, or that computer sleeps and will

@@ -26,6 +26,8 @@ pub enum Why {
 
 /// A copy of the records takes so much of the disk.
 const RECORDS: usize = 64 << 10;
+/// So many passwords, and so many recovery keys, of one disk are tried.
+const WAYS: usize = 8;
 const SIGN: &[u8] = b"-FVE-FS-";
 /// By this a disk is known whose first sectors look like a sound FAT32: an older Windows finds a program there that reads the disk.
 const MARK: [u8; 16] = *b"\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01";
@@ -225,13 +227,15 @@ impl Lock {
             let mine = all
                 .iter()
                 .filter(|(what, _, b)| *what == 2 && b.len() > 28 && number::<2>(b, 26) == *kind);
-            mine.filter_map(|(_, _, b)| {
-                let parts = entries(&b[28..]);
-                let salt = parts.iter().find(|p| p.1 == 3 && p.2.len() >= 20)?.2;
-                let sealed = parts.iter().find(|p| p.1 == 5)?.2;
-                unseal(&stretch(secret.as_ref()?, &salt[4..20]), sealed)
-            })
-            .next()
+            // Each of them takes a quarter of a second, and damaged records may hold hundreds.
+            mine.take(WAYS)
+                .filter_map(|(_, _, b)| {
+                    let parts = entries(&b[28..]);
+                    let salt = parts.iter().find(|p| p.1 == 3 && p.2.len() >= 20)?.2;
+                    let sealed = parts.iter().find(|p| p.1 == 5)?.2;
+                    unseal(&stretch(secret.as_ref()?, &salt[4..20]), sealed)
+                })
+                .next()
         });
         let main = opened.ok_or(Why::Secret)?;
         let sealed = all

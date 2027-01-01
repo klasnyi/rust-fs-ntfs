@@ -189,7 +189,7 @@ pub unsafe extern "C" fn disks_open_ntfs(
             false => Volume::open_to_read(disk)?,
         };
         if !sound {
-            why = Some(OnlyRead::Damaged);
+            why = Some(OnlyRead::LockDamaged);
         }
         *only_read = why.map_or(0, |w| w as c_int);
         *volume = Box::into_raw(Box::new(Open {

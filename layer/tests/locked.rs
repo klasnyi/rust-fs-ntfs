@@ -478,6 +478,37 @@ fn damaged_records_are_not_believed() {
     }
 }
 
+/// Hundreds of passwords in damaged records: the answer does not take minutes.
+#[test]
+fn many_ways_in_do_not_take_for_ever() {
+    let (mut data, places) = start(0x8004);
+    let salt = [&[0; 4][..], &[9; 16]].concat();
+    let one = entry(
+        2,
+        8,
+        &[
+            &[0; 26][..],
+            &0x2000u16.to_le_bytes(),
+            &entry(0, 3, &salt),
+            &entry(0, 5, &[7; 72]),
+        ]
+        .concat(),
+    );
+    for p in &places[..3] {
+        let b = &mut data[*p as usize..][..64 << 10];
+        let all = one.repeat(400);
+        b[112..112 + all.len()].copy_from_slice(&all);
+        let size = (112 + all.len()).next_multiple_of(16);
+        b[8..10].copy_from_slice(&(size as u16 / 16).to_le_bytes());
+        b[64..68].copy_from_slice(&(48 + all.len() as u32).to_le_bytes());
+        b[size..size + 2].copy_from_slice(&((65536 - size) as u16).to_le_bytes());
+        sum(b);
+    }
+    let begun = std::time::Instant::now();
+    assert_eq!(unlock(&data, SECRET).err(), Some(Why::Secret));
+    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+}
+
 /// Anything may be there instead, with a sum that agrees: an answer, never a crash, and no place past the disk.
 #[test]
 fn records_of_any_kind_are_answered() {
