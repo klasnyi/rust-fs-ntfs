@@ -3,6 +3,7 @@
 
 use crate::disk::Raw;
 use crate::journal::{pieces, Journal, HEAD};
+use crate::names::{from_plain, to_plain};
 use crate::open::OnlyRead;
 use engines::{parent, Engine, Entry, Handle};
 use fs_ntfs::error::{Error, Kind};
@@ -85,7 +86,8 @@ impl<R: Raw> Plain<R> {
         );
         let open = marks.0 || marks.1 == Some(true);
         let failed = shape.has_failed(&boot) || shape.second_mark().is_some_and(|m| second[0] & m.1 >> 1 == 0);
-        if open && writable {
+        // Also where another program has marked it as closed.
+        if writable {
             mend_root(&mut g, &shape)?;
         }
         let log = find_log(&mut g, &shape).unwrap_or_default();
@@ -384,9 +386,12 @@ impl<R: Raw> Plain<R> {
     pub fn look(&mut self, folder: u64, mut each: impl FnMut(u64, Entry)) -> Result<()> {
         let folder = self.path(folder)?;
         let all = self.engine()?.list(&folder)?;
-        for e in all {
+        for mut e in all {
             if !(folder.is_empty() && e.name == LOG) {
-                each(self.number(&join(&folder, &e.name)), e);
+                // A slash comes only from damage, and the path would lead to another file.
+                let id = self.number(&join(&folder, &e.name.replace('/', "\0")));
+                e.name = from_plain(&e.name);
+                each(id, e);
             }
         }
         Ok(())
@@ -452,6 +457,7 @@ impl<R: Raw> Plain<R> {
     }
 
     pub fn create(&mut self, folder: u64, name: &str, is_folder: bool) -> Result<u64> {
+        let name = &to_plain(name);
         check_name(name)?;
         self.begin()?;
         let path = join(&self.path(folder)?, name);
@@ -474,8 +480,19 @@ impl<R: Raw> Plain<R> {
 
     pub fn remove(&mut self, folder: u64, name: &str) -> Result<()> {
         self.begin()?;
-        let path = join(&self.path(folder)?, name);
+        let folder = self.path(folder)?;
+        let path = join(&folder, &self.there(&folder, name)?);
         self.remove_path(&path)
+    }
+
+    /// The name as it is on the disk: another system may have left a dot or a space at the end.
+    fn there(&mut self, folder: &str, name: &str) -> Result<String> {
+        if name.contains('/') {
+            return Err(Error::invalid("such a name is not possible here"));
+        }
+        let ours = to_plain(name);
+        let theirs = ours != name && !self.has_name(folder, &ours)? && self.has_name(folder, name)?;
+        Ok(if theirs { name.into() } else { ours })
     }
 
     fn remove_path(&mut self, path: &str) -> Result<()> {
@@ -523,9 +540,11 @@ impl<R: Raw> Plain<R> {
 
     /// With `replace` a file or an empty folder in the way goes, but only after the new one is in its place.
     pub fn rename(&mut self, folder: u64, name: &str, to: u64, new: &str, replace: bool) -> Result<()> {
+        let new = &to_plain(new);
         check_name(new)?;
         self.begin()?;
-        let (from, to) = (join(&self.path(folder)?, name), join(&self.path(to)?, new));
+        let at = self.path(folder)?;
+        let (from, to) = (join(&at, &self.there(&at, name)?), join(&self.path(to)?, new));
         // One of the engines would replace a file without a word.
         let at = parent(&to).0;
         let mut there = None;
@@ -564,7 +583,7 @@ impl<R: Raw> Plain<R> {
     }
 }
 
-/// What neither format can keep. A dot or a space at the end Windows does not see, and such a file could not be opened there.
+/// What is left that neither format can keep.
 fn check_name(name: &str) -> Result<()> {
     let wrong = |c: char| c < ' ' || "\"*/:<>?\\|".contains(c);
     let whole =
@@ -576,10 +595,7 @@ fn check_name(name: &str) -> Result<()> {
 
 /// Where our journal lies, offsets and lengths; nothing if there is none. The root may be half written, so it is searched byte by byte.
 fn find_log<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<Vec<(u64, u64)>> {
-    let places = match shape.root {
-        0 => vec![shape.root_place],
-        first => shape.chain(g, first, None)?,
-    };
+    let places = shape.root_places(g)?;
     let mut bytes = vec![];
     for (from, to) in places {
         let start = bytes.len();
@@ -637,7 +653,7 @@ fn mend_root<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<()> {
         _ => (0..count - 1).any(|i| e[2..32] == piece(i)),
     };
     let mut entries = vec![];
-    for (from, to) in shape.chain(g, shape.root, None)? {
+    for (from, to) in shape.root_places(g)? {
         let mut b = vec![0; (to - from) as usize];
         g.read_disk(from, &mut b)?;
         entries.extend(
@@ -665,6 +681,9 @@ fn mend_root<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<()> {
             _ => {}
         }
         i += 1;
+    }
+    if halves.is_empty() {
+        return Ok(());
     }
     for i in halves {
         let (at, e) = &entries[i];

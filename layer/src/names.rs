@@ -19,12 +19,26 @@ const LAST: [(char, char); 2] = [(' ', '\u{F028}'), ('.', '\u{F029}')];
 const CONTROL: u32 = 0xF000;
 
 pub fn to_disk(name: &str) -> String {
+    there(name, &PAIRS)
+}
+pub fn from_disk(name: &str) -> String {
+    back(name, &PAIRS)
+}
+/// On exFAT and FAT macOS does the same, only the sign of Apple stays as it is (seen 01.01.2027).
+pub fn to_plain(name: &str) -> String {
+    there(name, &PAIRS[..8])
+}
+pub fn from_plain(name: &str) -> String {
+    back(name, &PAIRS[..8])
+}
+
+fn there(name: &str, pairs: &[(char, char)]) -> String {
     if name == "." || name == ".." {
         return name.into();
     }
     let change = |c: char| match c {
         '\u{1}'..='\u{1F}' => char::from_u32(CONTROL + c as u32).expect("a private character"),
-        _ => PAIRS.iter().find(|p| p.0 == c).map_or(c, |p| p.1),
+        _ => pairs.iter().find(|p| p.0 == c).map_or(c, |p| p.1),
     };
     let mut new: String = name.chars().map(change).collect();
     if let Some(p) = LAST.iter().find(|p| new.ends_with(p.0)) {
@@ -34,10 +48,10 @@ pub fn to_disk(name: &str) -> String {
     new
 }
 
-pub fn from_disk(name: &str) -> String {
+fn back(name: &str, pairs: &[(char, char)]) -> String {
     let change = |c: char| match c {
         '\u{F001}'..='\u{F01F}' => char::from_u32(c as u32 - CONTROL).expect("a control character"),
-        _ => PAIRS.iter().find(|p| p.1 == c).map_or(c, |p| p.0),
+        _ => pairs.iter().find(|p| p.1 == c).map_or(c, |p| p.0),
     };
     let mut new: String = name.chars().map(change).collect();
     if let Some(p) = LAST.iter().find(|p| new.ends_with(p.1)) {

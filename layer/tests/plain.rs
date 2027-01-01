@@ -246,6 +246,21 @@ fn remove(v: &mut Plain<Ram>, path: &str) -> Result<(), Error> {
 fn with_files(format: Format) -> (Ram, Files) {
     with_files_in(format, 4096)
 }
+/// On exFAT the table tells of free clusters what it told when they were in use: other systems do not clear it.
+fn leave_old_links(ram: &Ram) {
+    let mut g = ram.0.lock().unwrap();
+    let d = &mut g.data;
+    let s = ntfs_layer::plain::shape::Shape::read(&d[..512], d.len() as u64).unwrap();
+    let root = s.place(s.root) as usize;
+    let map = (root..).step_by(32).find(|&i| d[i] == 0x81).unwrap();
+    let map = s.place(u32::from_le_bytes(d[map + 20..map + 24].try_into().unwrap()).into()) as usize;
+    for n in 2..s.count + 2 {
+        if d[map + ((n - 2) / 8) as usize] >> ((n - 2) % 8) & 1 == 0 {
+            let at = (s.fat + n * 4) as usize;
+            d[at..at + 4].copy_from_slice(&(2 + (n as u32 * 7) % s.count as u32).to_le_bytes());
+        }
+    }
+}
 fn with_files_in(format: Format, cluster: u32) -> (Ram, Files) {
     let ram = fresh_with(format, cluster);
     let mut v = open(&ram, format);
@@ -273,6 +288,9 @@ fn with_files_in(format: Format, cluster: u32) -> (Ram, Files) {
     remove(&mut v, "/.silidisk-files-x").unwrap();
     v.close().unwrap();
     let all = files(&mut v).unwrap();
+    if let Format::ExFat(_) = format {
+        leave_old_links(&ram);
+    }
     (Ram::of(ram.data()), all)
 }
 
@@ -324,15 +342,7 @@ fn names_and_numbers() {
                 .kind(),
             Kind::Exists
         );
-        for name in [
-            "нельзя: так",
-            "",
-            "вопрос?",
-            "точка.",
-            "пробел ",
-            "a\u{1}",
-            &"ы".repeat(256),
-        ] {
+        for name in ["", ".", "a/b", &"ы".repeat(256)] {
             assert_eq!(v.create(0, name, false).unwrap_err().kind(), Kind::Invalid, "{name:?}");
             assert_eq!(
                 v.rename(0, "пустой", 0, name, false).unwrap_err().kind(),
@@ -340,6 +350,45 @@ fn names_and_numbers() {
                 "{name:?}"
             );
         }
+        // Windows does not take these, and macOS writes others in their place (seen 01.01.2027).
+        let odd = [
+            "q1:?x",
+            "q2*\"<>|\\y",
+            "q3 ",
+            "q4.",
+            "q5\u{7}",
+            "q6\u{F8FF}z",
+            "q7..",
+            "q8. ",
+        ];
+        for name in odd {
+            put(&mut v, &format!("/{name}"), name.as_bytes()).unwrap_or_else(|e| panic!("{format:?} {name:?}: {e:?}"));
+            assert_eq!(v.create(0, name, false).unwrap_err().kind(), Kind::Exists, "{name:?}");
+        }
+        let now = files(&mut v).unwrap();
+        assert!(
+            odd.iter().all(|n| now[&format!("/{n}")].0 == n.len() as u64),
+            "{format:?}"
+        );
+        v.sync().unwrap();
+        let data = ram.data();
+        let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        for name in [
+            "q1\u{F022}\u{F025}",
+            "q3\u{F028}",
+            "q4\u{F029}",
+            "q5\u{F007}",
+            "q6\u{F8FF}",
+            "q7.\u{F029}",
+            "q8.\u{F028}",
+        ] {
+            place(&data, &units(name));
+        }
+        v.rename(0, "q3 ", 0, "q3?", false).unwrap();
+        v.remove(0, "q3?").unwrap();
+        odd.iter()
+            .filter(|n| **n != "q3 ")
+            .for_each(|n| v.remove(0, n).unwrap());
         assert!(v.rename(0, "Фото и й", inside, "сам в себя", false).is_err());
         // The number leads to the same file in its new place, and so do those inside of a folder.
         v.rename(0, "фильм.mov", photos, "ФИЛЬМ.MOV", false).unwrap();
@@ -514,11 +563,13 @@ fn states(format: Format, before: &[u8], log: &[Option<(u64, Vec<u8>)>], mut loo
 }
 
 fn cuts(format: Format) {
-    [false, true].into_iter().for_each(|each| cuts_in(format, each, 0));
+    [false, true]
+        .into_iter()
+        .for_each(|each| cuts_in(format, 4096, each, 0));
 }
 /// `more`: so many names more lie in the root before, and ours comes to another place of a sector.
-fn cuts_in(format: Format, each: bool, more: usize) {
-    let (ram, mut old) = with_files(format);
+fn cuts_in(format: Format, cluster: u32, each: bool, more: usize) {
+    let (ram, mut old) = with_files_in(format, cluster);
     if more > 0 {
         // Past our own way, and first the holes our names have left: ours has to come to the end of the root.
         let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
@@ -606,7 +657,14 @@ fn cuts_in(format: Format, each: bool, more: usize) {
 #[test]
 fn power_cuts_and_the_place_of_our_name() {
     std::thread::scope(|s| {
-        (1..7).for_each(|more| drop(s.spawn(move || cuts_in(Format::ExFat(512), false, more))));
+        (1..7).for_each(|more| drop(s.spawn(move || cuts_in(Format::ExFat(512), 4096, false, more))));
+    });
+}
+/// So small that the root itself grows: half way its chain leads to nothing, and our journal is in it.
+#[test]
+fn power_cuts_when_the_root_grows() {
+    std::thread::scope(|s| {
+        (0..7).for_each(|more| drop(s.spawn(move || cuts_in(Format::ExFat(512), 512, false, more))));
     });
 }
 #[test]
@@ -762,17 +820,38 @@ fn power_cuts_in_a_file_changed_in_place_in(format: Format, cluster: u32) {
     }
 }
 
+/// The engine itself writes a file, after it has deleted others.
+fn elsewhere(ram: &Ram, format: Format, name: &str, data: &[u8], gone: &[String]) {
+    if let Format::ExFat(_) = format {
+        let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+        gone.iter().for_each(|n| other.unlink(n).unwrap());
+        other.write_file(name, data).unwrap();
+        other.unmount().unwrap();
+    } else {
+        let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
+        gone.iter().for_each(|n| other.unlink(n).unwrap());
+        let f = other.create_file(name).unwrap();
+        other.write(&f, 0, data).unwrap();
+        other.unmount().unwrap();
+    }
+}
+
 /// No room for the journal: only the order of the steps is left, and a file in many pieces is deleted.
 #[test]
 fn power_cuts_on_a_full_disk() {
     std::thread::scope(|s| {
         ALL.iter()
-            .for_each(|f| drop(s.spawn(|| power_cuts_on_a_full_disk_in(*f))))
+            .for_each(|f| drop(s.spawn(|| power_cuts_on_a_full_disk_in(*f, 4096, false))));
+        // So many clusters that the film is given back in parts.
+        s.spawn(|| power_cuts_on_a_full_disk_in(Format::ExFat(512), 512, false));
+        // And with room enough, but only in pieces: the journal itself lies so.
+        ALL.iter()
+            .for_each(|f| drop(s.spawn(|| power_cuts_on_a_full_disk_in(*f, 4096, true))));
     });
 }
-fn power_cuts_on_a_full_disk_in(format: Format) {
+fn power_cuts_on_a_full_disk_in(format: Format, cluster: u32, has_room: bool) {
     {
-        let (ram, _) = with_files(format);
+        let (ram, _) = with_files_in(format, cluster);
         let mut v = open(&ram, format);
         // A film in many pieces: every other small file goes, and it takes their places.
         let most = v.free().unwrap() as usize - (3 << 20);
@@ -782,21 +861,29 @@ fn power_cuts_on_a_full_disk_in(format: Format) {
             let f = v.create(folder, &i.to_string(), false).unwrap();
             v.write(f, 0, &bytes(i as u64, 65536)).unwrap();
         }
-        let left = v.free().unwrap() as usize;
-        put(&mut v, "/большой", &vec![5; left - (1 << 20)]).unwrap();
-        (0..count)
-            .step_by(2)
-            .for_each(|i| v.remove(folder, &i.to_string()).unwrap());
-        put(&mut v, "/в кусках", &vec![6; count / 2 * 65536]).unwrap();
-        remove(&mut v, "/.silidisk-files-x").unwrap();
         v.close().unwrap();
-        let (before, old) = (ram.data(), files(&mut v).unwrap());
+        let long = if has_room { 1 << 20 } else { count / 2 * 65536 };
+        // Past our own way: with it there is a journal, and when it goes, there is room for it again.
+        let rest = open(&ram, format).free().unwrap() as usize - if has_room { 0 } else { 1 << 20 };
+        elsewhere(&ram, format, "большой", &vec![5; rest], &[]);
+        let gone: Vec<_> = (0..count).step_by(2).map(|i| format!("мелкие/{i}")).collect();
+        elsewhere(&ram, format, "в кусках", &vec![6; long], &gone);
+        if let Format::ExFat(_) = format {
+            leave_old_links(&ram);
+        }
+        let mut v = open(&ram, format);
+        let (before, old, left) = (ram.data(), files(&mut v).unwrap(), v.free().unwrap());
+        assert!(
+            if has_room { left > 3 << 20 } else { left < 2 << 20 },
+            "{format:?}: {left}"
+        );
         drop(v);
         ram.0.lock().unwrap().log.clear();
         let mut v = open(&ram, format);
         remove(&mut v, "/в кусках").unwrap();
-        // There is no other place for it than that of the one just deleted.
-        put(&mut v, "/новый", &vec![7; count / 2 * 65536]).unwrap();
+        // Now there is room for the journal, and for this file only where that one was.
+        let new_long = if has_room { long } else { long - (2 << 20) };
+        put(&mut v, "/новый", &vec![7; new_long]).unwrap();
         remove(&mut v, "/.silidisk-files-x").unwrap();
         v.close().unwrap();
         let mut new = files(&mut v).unwrap();
@@ -859,16 +946,7 @@ fn power_cuts_in_the_place_of_a_deleted_file_in(format: Format) {
     v.close().unwrap();
     // Past our own way: with it the journal would be there already.
     let rest = vec![5; open(&ram, format).free().unwrap() as usize - 300_000];
-    if let Format::ExFat(_) = format {
-        let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
-        other.write_file("большой", &rest).unwrap();
-        other.unmount().unwrap();
-    } else {
-        let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
-        let f = other.create_file("большой").unwrap();
-        other.write(&f, 0, &rest).unwrap();
-        other.unmount().unwrap();
-    }
+    elsewhere(&ram, format, "большой", &rest, &[]);
     let mut v = open(&ram, format);
     let (before, old) = (ram.data(), files(&mut v).unwrap());
     ram.0.lock().unwrap().log.clear();
@@ -928,6 +1006,95 @@ fn a_full_root() {
     other.unmount().unwrap();
     let mut v = open(&ram, Format::Fat16);
     v.remove(0, "пустой").unwrap();
+    v.close().unwrap();
+}
+
+/// Linux leaves a space at the end of a name on exFAT. Such a file is renamed and removed like any other.
+#[test]
+fn names_another_system_left() {
+    let format = Format::ExFat(512);
+    let (ram, _) = with_files(format);
+    let mut v = open(&ram, format);
+    v.create(0, "один ", false).unwrap();
+    v.create(0, "два ", false).unwrap();
+    v.close().unwrap();
+    drop(v);
+    let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+    for name in ["один", "два"] {
+        other.rename(&format!("{name}\u{F028}"), &format!("{name} ")).unwrap();
+    }
+    other.unmount().unwrap();
+    let mut v = open(&ram, format);
+    v.rename(0, "один ", 0, "раз", false).unwrap();
+    v.remove(0, "два ").unwrap();
+    let now = files(&mut v).unwrap();
+    assert!(now.contains_key("/раз") && !now.keys().any(|k| k.ends_with(' ')));
+    v.close().unwrap();
+}
+
+/// A name with a slash in it, which only damage makes: it does not lead to a file of the same name in a folder.
+#[test]
+fn a_name_with_a_slash() {
+    for format in [Format::Fat16, Format::ExFat(512)] {
+        let (ram, _) = with_files(format);
+        let mut v = open(&ram, format);
+        let folder = v.create(0, "ab", true).unwrap();
+        v.create(folder, "cd", false).unwrap();
+        let inside = v.create(folder, "cd2 й", false).unwrap();
+        v.write(inside, 0, b"precious").unwrap();
+        v.create(0, "ab.cd2 й", false).unwrap();
+        v.close().unwrap();
+        drop(v);
+        let mut d = ram.data();
+        let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let at = place(&d, &units("ab.c"));
+        d[at + 4] = b'/';
+        if let Format::ExFat(_) = format {
+            // The set of entries with its sum.
+            let set = at - 2 - 64;
+            let sum = fs_exfat::primitives::entry_set_checksum(&d[set..set + 96]).to_le_bytes();
+            d[set + 2..set + 4].copy_from_slice(&sum);
+        }
+        let Ok((mut v, _)) = Plain::open(Ram::of(d), format.size(), format.sector(), true, 1) else {
+            continue;
+        };
+        let mut odd = None;
+        let _ = v.look(0, |id, e| odd = odd.or((e.name == "ab/cd2 й").then_some(id)));
+        let mut b = [0; 8];
+        assert!(
+            odd.is_none_or(|id| v.read(id, 0, &mut b).is_err()),
+            "{format:?}: another file is read"
+        );
+        assert!(
+            v.remove(0, "ab/cd2 й").is_err() && v.rename(0, "ab/cd2 й", 0, "x", false).is_err(),
+            "{format:?}"
+        );
+        let inside = id(&mut v, "/ab/cd2 й").unwrap();
+        assert_eq!(v.read(inside, 0, &mut b).unwrap(), 8, "{format:?}");
+    }
+}
+
+/// A half of our name behind the end of the root, and another program has marked the volume as closed.
+#[test]
+fn half_of_our_name_on_a_closed_volume() {
+    let format = Format::ExFat(512);
+    let (ram, _) = with_files(format);
+    // The holes in the root are taken: a new name has to come to its end.
+    (0..3).for_each(|i| elsewhere(&ram, format, &format!("имя на две записи {i}"), &[], &[]));
+    let mut d = ram.data();
+    let s = ntfs_layer::plain::shape::Shape::read(&d[..512], format.size()).unwrap();
+    let root = s.place(s.root) as usize;
+    let end = (root..).step_by(32).find(|&i| d[i] == 0).unwrap();
+    let at = (end / 512 + 1) * 512;
+    d[at] = 0xC1;
+    let name: Vec<u8> = ".silidisk-files-journal"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    d[at + 2..at + 32].copy_from_slice(&name[..30]);
+    let mut v = open(&Ram::of(d), format);
+    let photos = id(&mut v, "/Фото и й").unwrap();
+    v.remove(photos, "снимок 1.jpg").unwrap();
     v.close().unwrap();
 }
 
@@ -1109,6 +1276,10 @@ fn a_barrier_fails_in(format: Format) {
                 sums.contains(&now["/фильм.mov"].1),
                 "{what}: the film is neither the old one nor the new one"
             );
+            assert!(
+                done.is_err() || rest.is_err() || now["/фильм.mov"].1 == sums[1],
+                "{what}: it was called done"
+            );
         }
     }
 }
@@ -1179,11 +1350,18 @@ fn damaged_volumes() {
                     Err(_) => done.0 = 1,
                     Ok((mut v, Some(_))) => {
                         done.1 = 1;
+                        // What was left half done may have been finished; after that not a byte is written.
+                        let written = || ram.0.lock().unwrap().log.iter().flatten().count();
+                        let before = written();
                         let _ = files(&mut v);
+                        let tried = [
+                            put(&mut v, "/новое", b"1").is_err(),
+                            remove(&mut v, "/фильм.mov").is_err(),
+                        ];
                         let _ = v.close();
                         assert!(
-                            ram.0.lock().unwrap().log.iter().flatten().count() == 0 || v.close().is_ok(),
-                            "{format:?} {seed}"
+                            tried == [true; 2] && written() == before,
+                            "{format:?} {seed}: {tried:?}"
                         );
                     }
                     Ok((mut v, None)) => {

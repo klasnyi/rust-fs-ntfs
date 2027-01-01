@@ -176,10 +176,17 @@ impl Shape {
                 .then(|| vec![(self.place(first), self.place(first) + n * self.cluster)])
                 .ok_or_else(wrong);
         }
+        let (all, is_whole) = self.reach(disk, first, self.count)?;
+        is_whole.then_some(all).ok_or_else(wrong)
+    }
+
+    /// As far as a chain leads, but for so many clusters, and whether that is its end. Where the power has gone off the root may lead
+    /// to a cluster that is not in the table yet.
+    pub fn reach<R: Raw>(&self, disk: &mut Gather<R>, first: u64, most: u64) -> Result<(Vec<(u64, u64)>, bool), Error> {
         let (mut all, mut now): (Vec<(u64, u64)>, _) = (vec![], first);
-        for _ in 0..self.count {
+        for _ in 0..most {
             if !self.is_cluster(now) {
-                return Err(wrong());
+                return Ok((all, false));
             }
             let at = self.place(now);
             match all.last_mut() {
@@ -192,10 +199,18 @@ impl Shape {
                 .map_err(Error::io)?;
             now = self.link(&b[..width]);
             if now > LAST {
-                return Ok(all);
+                return Ok((all, true));
             }
         }
-        Err(wrong())
+        Ok((all, false))
+    }
+
+    /// Where the root lies, as far as it can be read: no root is longer than so.
+    pub fn root_places<R: Raw>(&self, disk: &mut Gather<R>) -> Result<Vec<(u64, u64)>, Error> {
+        match self.root {
+            0 => Ok(vec![self.root_place]),
+            first => Ok(self.reach(disk, first, (16 << 20) / self.cluster + 1)?.0),
+        }
     }
 }
 

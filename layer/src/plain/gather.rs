@@ -382,20 +382,40 @@ impl<R: Raw> Gather<R> {
         }
         let width = s.width() as usize;
         let both = old.chunks_exact(width).zip(new.chunks_exact(width));
-        let one = both.flat_map(|(a, b)| {
+        let first = (at - s.fat) % s.fat_length / s.width();
+        let one = both.zip(first..).flat_map(|((a, b), n)| {
             let (was, is) = (s.link(a), s.link(b));
-            let less = is == 0 || is >= LAST && was != 0 && was < LAST;
+            // What the table of exFAT tells of a free cluster is of the past.
+            let less = self.is_used(n) && (is == 0 || is >= LAST && was != 0 && was < LAST);
             (if less { a } else { b }).to_vec()
         });
         Some(one.collect())
     }
 
-    /// A part of the table of FAT where every cluster that is taken into use, or given back, is a chain of its own. Without the journal
-    /// this is a step between: half of a chain would lead to a cluster that is free, and to such a volume the engine does not write.
+    /// A part of the table where every cluster that is taken into use, or given back, is a chain of its own; on exFAT nothing leads to it
+    /// yet, or any more. Without the journal this is a step between: half of a chain would lead to a cluster that is free, and to such
+    /// a volume the engine does not write.
     fn alone(&self, at: u64, old: &[u8], new: &[u8], back: bool) -> Option<Vec<u8>> {
-        let s = self.shape.as_ref().filter(|s| s.format != Format::ExFat)?;
-        self.first_in(at)?;
+        let s = self.shape.as_ref()?;
         let width = s.width() as usize;
+        if s.format == Format::ExFat {
+            if !(s.fat..s.fat + s.fat_length * s.fats).contains(&at) {
+                self.first_in(at).filter(|_| !back)?;
+                return Some(old.iter().zip(new).map(|(a, b)| a | b).collect());
+            }
+            let both = old.chunks_exact(width).zip(new.chunks_exact(width));
+            let first = (at - s.fat) % s.fat_length / s.width();
+            let one = both.zip(first..).flat_map(|((a, b), n)| {
+                let is_ready = if back { s.link(b) != 0 } else { !self.is_used(n) };
+                if is_ready {
+                    b
+                } else {
+                    a
+                }
+            });
+            return Some(one.copied().collect());
+        }
+        self.first_in(at)?;
         let end = &0x0FFF_FFFFu32.to_le_bytes()[..width];
         let both = old.chunks_exact(width).zip(new.chunks_exact(width));
         let changes =
@@ -508,16 +528,37 @@ impl<R: Raw> Gather<R> {
         let table = notes.iter().filter_map(|n| Some((n.0, n.2.as_deref()?)));
         self.write_runs(table)?;
         self.barrier()?;
-        let (mut more, less): (Vec<_>, Vec<_>) = notes
+        let (mut more, mut less): (Vec<_>, Vec<_>) = notes
             .iter()
             .filter(|n| n.2.is_none())
-            .map(|n| (n.0, &n.3[..], self.grows(&n.1, &n.3)))
-            .partition(|n| n.2 > 0);
-        // A name may lie in two sectors. Behind the end of a folder nobody sees its second half before the first one is there.
-        more.reverse();
-        for some in [more, less] {
-            if !some.is_empty() {
-                self.write_runs(some.into_iter().map(|n| (n.0, n.1)))?;
+            .partition(|n| self.grows(&n.1, &n.3) > 0);
+        // A name may lie in two sectors. On exFAT nobody sees its second half behind the end of a folder; on FAT nobody sees the first
+        // one alone, but the second alone is a file with a short name.
+        let apart = !written && self.shape.as_ref().is_some_and(|s| s.format != Format::ExFat);
+        if self.shape.as_ref().is_some_and(|s| s.format == Format::ExFat) {
+            more.reverse();
+        } else if apart {
+            less.reverse();
+        }
+        let is_half = |b: &[u8]| {
+            let last = &b[b.len() - 32..];
+            last[11] == 0x0F && last[0] != 0 && last[0] != 0xE5
+        };
+        for (some, comes) in [(more, true), (less, false)] {
+            let mut part = vec![];
+            for (at, old, _, new) in some {
+                if apart && !comes && is_half(old) {
+                    self.write_runs(part.drain(..))?;
+                    self.barrier()?;
+                }
+                part.push((*at, &new[..]));
+                if apart && comes && is_half(new) {
+                    self.write_runs(part.drain(..))?;
+                    self.barrier()?;
+                }
+            }
+            if !part.is_empty() {
+                self.write_runs(part.into_iter())?;
                 self.barrier()?;
             }
         }

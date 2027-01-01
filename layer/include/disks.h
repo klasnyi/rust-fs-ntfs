@@ -26,6 +26,7 @@ void disks_forget_lock(void *lock);
 /// Opens an NTFS partition past macOS; without `writable` nothing is written. A disk that must not be written to is opened for reading
 /// all the same, and `only_read` says why: 1 Windows or this app has not closed it, 2 Windows sleeps and will come back to it,
 /// 3 it is damaged, or what would tell of that cannot be read, 4 its blocks are smaller than its sectors, 5 the copies of what BitLocker keeps on it differ; otherwise it is 0.
+/// exFAT and FAT so damaged that their engine refuses them are not opened at all: EPERM or EIO.
 /// Opened only for reading, `only_read` says why some files may not be seen: 1, 2 or 3.
 /// `at` is as for `disks_format_ntfs`, `lock` is null or from `disks_unlock` for this very partition. `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
 int disks_open_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, bool writable, const void *lock, void **volume, int *only_read, char *message, size_t room);
