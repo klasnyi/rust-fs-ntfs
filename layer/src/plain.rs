@@ -429,6 +429,7 @@ impl<R: Raw> Plain<R> {
     }
 
     pub fn create(&mut self, folder: u64, name: &str, is_folder: bool) -> Result<u64> {
+        check_name(name)?;
         self.begin()?;
         let path = join(&self.path(folder)?, name);
         self.act(|v, _, _| v.create(&path, is_folder))?;
@@ -473,6 +474,7 @@ impl<R: Raw> Plain<R> {
 
     /// With `replace` a file or an empty folder in the way goes, but only after the new one is in its place.
     pub fn rename(&mut self, folder: u64, name: &str, to: u64, new: &str, replace: bool) -> Result<()> {
+        check_name(new)?;
         self.begin()?;
         let (from, to) = (join(&self.path(folder)?, name), join(&self.path(to)?, new));
         // One of the engines would replace a file without a word.
@@ -506,6 +508,16 @@ impl<R: Raw> Plain<R> {
             None => Ok(()),
         }
     }
+}
+
+/// What neither format can keep. A dot or a space at the end Windows does not see, and such a file could not be opened there.
+fn check_name(name: &str) -> Result<()> {
+    let wrong = |c: char| c < ' ' || "\"*/:<>?\\|".contains(c);
+    let whole =
+        !name.is_empty() && name.encode_utf16().count() <= 255 && !name.contains(wrong) && !name.ends_with(['.', ' ']);
+    whole
+        .then_some(())
+        .ok_or_else(|| Error::invalid("such a name is not possible here"))
 }
 
 /// A folder of exFAT in a row: its length is that of its clusters.

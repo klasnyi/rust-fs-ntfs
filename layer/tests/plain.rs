@@ -297,7 +297,22 @@ fn names_and_numbers() {
                 .kind(),
             Kind::Exists
         );
-        assert!(v.create(0, "нельзя: так", false).is_err());
+        for name in [
+            "нельзя: так",
+            "",
+            "вопрос?",
+            "точка.",
+            "пробел ",
+            "a\u{1}",
+            &"ы".repeat(256),
+        ] {
+            assert_eq!(v.create(0, name, false).unwrap_err().kind(), Kind::Invalid, "{name:?}");
+            assert_eq!(
+                v.rename(0, "пустой", 0, name, false).unwrap_err().kind(),
+                Kind::Invalid,
+                "{name:?}"
+            );
+        }
         assert!(v.rename(0, "Фото и й", inside, "сам в себя", false).is_err());
         // The number leads to the same file in its new place, and so do those inside of a folder.
         v.rename(0, "фильм.mov", photos, "ФИЛЬМ.MOV", false).unwrap();
