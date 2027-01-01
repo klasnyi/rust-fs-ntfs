@@ -168,7 +168,7 @@ fn id(v: &mut Plain<Ram>, path: &str) -> Option<u64> {
                 found = Some(id)
             }
         })
-        .unwrap();
+        .ok()?;
         at = found?;
     }
     Some(at)
@@ -211,12 +211,12 @@ fn put(v: &mut Plain<Ram>, path: &str, data: &[u8]) -> Result<(), Error> {
         v.write(f, i as u64 * 200_000, part)?;
     }
     v.set_times(f, 1_000_000_000_000_000_000, 1_100_000_000_000_000_000)?;
-    let to = id(v, folder).unwrap();
+    let to = id(v, folder).ok_or_else(|| Error::not_found(folder))?;
     v.rename(aside, "1", to, name, true)
 }
 fn remove(v: &mut Plain<Ram>, path: &str) -> Result<(), Error> {
     let (folder, name) = path.rsplit_once('/').unwrap();
-    let at = id(v, folder).unwrap();
+    let at = id(v, folder).ok_or_else(|| Error::not_found(folder))?;
     v.remove(at, name)
 }
 
@@ -372,7 +372,10 @@ fn work(v: &mut Plain<Ram>, each: bool) -> Result<(), Error> {
     sync(v)?;
     remove(v, "/Фото и й/снимок 2.jpg")?;
     sync(v)?;
-    let (photos, inside) = (id(v, "/Фото и й").unwrap(), id(v, "/Фото и й/Внутри").unwrap());
+    let (photos, inside) = (
+        id(v, "/Фото и й").ok_or_else(|| Error::not_found("/Фото и й"))?,
+        id(v, "/Фото и й/Внутри").ok_or_else(|| Error::not_found("/Фото и й/Внутри"))?,
+    );
     v.rename(
         photos,
         "снимок 4.jpg",
@@ -544,4 +547,91 @@ fn power_cuts_fat16() {
 #[test]
 fn power_cuts_fat32() {
     cuts(Format::Fat32);
+}
+
+/// Damaged volumes: nothing stops the program, nothing hangs, and what is told to be whole can be worked with. `SEEDS`: how many.
+#[test]
+fn damaged_volumes() {
+    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+    let formats: Vec<(Format, Vec<u8>, Files)> = ALL
+        .iter()
+        .map(|&f| {
+            let (ram, all) = with_files(f);
+            (f, ram.data(), all)
+        })
+        .collect();
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let counts = Mutex::new((0, 0, 0, 0));
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| loop {
+                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if seed >= seeds {
+                    return;
+                }
+                let (format, data, old) = &formats[(seed % 4) as usize];
+                let (mut d, mut random) = (data.clone(), bytes(seed + 1000, 4096).into_iter());
+                let mut any =
+                    |below: usize| (0..4).fold(0usize, |n, _| n << 8 | random.next().unwrap() as usize) % below;
+                // Most of what matters lies at the beginning: the first sector, the table, the root.
+                for _ in 0..1 + any(6) {
+                    let at = if any(3) == 0 { any(d.len()) } else { any(900 << 10) };
+                    match any(4) {
+                        0 => d[at] ^= 1 << any(8),
+                        1 => d[at..at + 4].fill(0xFF),
+                        2 => d[at / 512 * 512..at / 512 * 512 + 512].fill(0),
+                        _ => d[at..at + 2].copy_from_slice(&(any(65536) as u16).to_le_bytes()),
+                    }
+                }
+                // Marked as not closed every other time: then it is looked at as a whole first.
+                if seed % 8 >= 4 {
+                    let (byte, mask) = match format {
+                        Format::ExFat(_) => (106, 2),
+                        Format::Fat16 => (37, 1),
+                        Format::Fat32 => (65, 1),
+                    };
+                    d[byte] |= mask;
+                }
+                let ram = Ram::of(d);
+                let begun = std::time::Instant::now();
+                let mut done = (0, 0, 0, 0);
+                match Plain::open(ram.clone(), format.size(), format.sector(), true, number(&ram)) {
+                    Err(_) => done.0 = 1,
+                    Ok((mut v, Some(_))) => {
+                        done.1 = 1;
+                        let _ = files(&mut v);
+                        let _ = v.close();
+                        assert!(
+                            ram.0.lock().unwrap().log.iter().flatten().count() == 0 || v.close().is_ok(),
+                            "{format:?} {seed}"
+                        );
+                    }
+                    Ok((mut v, None)) => {
+                        let before = files(&mut v);
+                        let worked = work(&mut v, seed % 2 == 0).is_ok();
+                        let _ = v.close();
+                        done.2 = 1;
+                        // What could be read before and was not touched is the same after all that.
+                        if let (Ok(before), true) = (before, worked) {
+                            done.3 = 1;
+                            let now = files(&mut v).unwrap_or_else(|e| panic!("{format:?} {seed}: {e:?}"));
+                            for k in old.keys().filter(|k| {
+                                k.starts_with("/Фото и й/снимок")
+                                    && !["1", "2", "4"].iter().any(|n| k.ends_with(&format!(" {n}.jpg")))
+                            }) {
+                                assert!(before.get(k) == now.get(k), "{format:?} {seed}: {k} has changed");
+                            }
+                        }
+                    }
+                }
+                assert!(begun.elapsed().as_secs() < 20, "{format:?} {seed}: it takes too long");
+                let mut all = counts.lock().unwrap();
+                *all = (all.0 + done.0, all.1 + done.1, all.2 + done.2, all.3 + done.3);
+            });
+        }
+    });
+    println!(
+        "damaged: not opened, only read, opened, worked to the end: {:?}",
+        counts.lock().unwrap()
+    );
 }
