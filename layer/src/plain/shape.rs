@@ -205,11 +205,11 @@ impl Shape {
         Ok((all, false))
     }
 
-    /// Where the root lies, as far as it can be read: no root is longer than so.
+    /// Where the root lies, as far as it can be read: the engines take no longer one.
     pub fn root_places<R: Raw>(&self, disk: &mut Gather<R>) -> Result<Vec<(u64, u64)>, Error> {
         match self.root {
             0 => Ok(vec![self.root_place]),
-            first => Ok(self.reach(disk, first, (16 << 20) / self.cluster + 1)?.0),
+            first => Ok(self.reach(disk, first, (64 << 20) / self.cluster + 1)?.0),
         }
     }
 }

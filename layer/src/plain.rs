@@ -337,6 +337,9 @@ impl<R: Raw> Plain<R> {
         self.disk.get().commit()?;
         self.has_log = true;
         let log = find_log(&mut self.disk.get(), &self.shape)?;
+        if log.is_empty() {
+            return Err(Error::refused("our journal is not found"));
+        }
         self.take_log(log)
     }
 
@@ -389,7 +392,10 @@ impl<R: Raw> Plain<R> {
     pub fn look(&mut self, folder: u64, mut each: impl FnMut(u64, Entry)) -> Result<()> {
         let folder = self.path(folder)?;
         let all = self.engine()?.list(&folder)?;
-        self.seen = Some((folder.clone(), all.iter().map(|e| (e.name.clone(), e.clone())).collect()));
+        self.seen = Some((
+            folder.clone(),
+            all.iter().map(|e| (e.name.clone(), e.clone())).collect(),
+        ));
         for mut e in all {
             if !(folder.is_empty() && e.name == LOG) {
                 // A slash comes only from damage, and the path would lead to another file.
@@ -406,6 +412,11 @@ impl<R: Raw> Plain<R> {
         if let Some(e) = self.seen.as_ref().filter(|s| s.0 == folder).and_then(|s| s.1.get(name)) {
             return Ok(e.clone());
         }
+        self.exact(path)
+    }
+
+    /// As the engine finds it: for it letters large and small are the same, and of two such files it would change the first.
+    fn exact(&mut self, path: &str) -> Result<Entry> {
         let e = self.engine()?.stat(path)?;
         let same = e.name == parent(path).1;
         same.then_some(e).ok_or_else(|| Error::not_found(path))
@@ -465,10 +476,10 @@ impl<R: Raw> Plain<R> {
     }
 
     pub fn create(&mut self, folder: u64, name: &str, is_folder: bool) -> Result<u64> {
-        let name = &to_plain(name);
-        check_name(name)?;
+        check_name(&to_plain(name))?;
         self.begin()?;
-        let path = join(&self.path(folder)?, name);
+        let folder = self.path(folder)?;
+        let path = join(&folder, &self.there(&folder, name)?);
         self.act(|v, _, _| v.create(&path, is_folder))?;
         self.know(&path, true)?;
         Ok(self.number(&path))
@@ -499,12 +510,15 @@ impl<R: Raw> Plain<R> {
             return Err(Error::invalid("such a name is not possible here"));
         }
         let ours = to_plain(name);
-        let theirs = ours != name && !self.has_name(folder, &ours)? && self.has_name(folder, name)?;
+        let theirs = ours != name && self.has_name(folder, name)?;
+        if theirs && self.has_name(folder, &ours)? {
+            return Err(Error::refused("two files look the same here"));
+        }
         Ok(if theirs { name.into() } else { ours })
     }
 
     fn remove_path(&mut self, path: &str) -> Result<()> {
-        let e = self.entry(path)?;
+        let e = self.exact(path)?;
         for size in self.parts(&e)? {
             self.act(|v, _, _| v.set_size(path, size))?;
         }
@@ -548,15 +562,17 @@ impl<R: Raw> Plain<R> {
 
     /// With `replace` a file or an empty folder in the way goes, but only after the new one is in its place.
     pub fn rename(&mut self, folder: u64, name: &str, to: u64, new: &str, replace: bool) -> Result<()> {
-        let new = &to_plain(new);
-        check_name(new)?;
+        check_name(&to_plain(new))?;
         self.begin()?;
         let at = self.path(folder)?;
-        let (from, to) = (join(&at, &self.there(&at, name)?), join(&self.path(to)?, new));
+        let from = join(&at, &self.there(&at, name)?);
+        self.exact(&from)?;
+        let at = self.path(to)?;
+        let to = join(&at, &self.there(&at, new)?);
         // One of the engines would replace a file without a word.
         let at = parent(&to).0;
         let mut there = None;
-        if self.has_name(at, new)? {
+        if self.has_name(at, parent(&to).1)? {
             let e = self.engine()?.stat(&to)?;
             there = Some((join(at, &e.name), e.is_folder)).filter(|t| t.0 != from);
         }

@@ -494,7 +494,7 @@ fn for_others(to: &std::path::Path, old: &Files, new: &Files) {
     let hex = |f: &(u64, [u8; 32])| f.1.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let line = |(k, is): (&String, &_)| {
         let hashes: Vec<_> = [Some(is), new.get(k)].into_iter().flatten().map(hex).collect();
-        let gone = MAY_GO.contains(&k.as_str());
+        let gone = MAY_GO.contains(&k.as_str()) || k == "/в кусках";
         format!("{gone}\t{}\t{}\n", places(k).join("|"), hashes.join("|"))
     };
     std::fs::write(to, old.iter().map(line).collect::<String>()).unwrap();
@@ -610,7 +610,7 @@ fn cuts_in(format: Format, cluster: u32, each: bool, more: usize) {
                 // For macOS and Windows to look at: `DUMP` is a folder. As the disk was left, and as we have put it in order.
                 if let Some(to) = std::env::var_os("DUMP").filter(|_| n % 5 == 0) {
                     v.close().unwrap();
-                    let kind = format!("{format:?}-{each}-{more}").replace(['(', ')'], "");
+                    let kind = format!("{format:?}-{cluster}-{each}-{more}").replace(['(', ')'], "");
                     let to = std::path::Path::new(&to);
                     std::fs::write(to.join(format!("{kind}-{count}.img")), ram.data()).unwrap();
                     std::fs::write(to.join(format!("{kind}-{count}-raw.img")), &d).unwrap();
@@ -896,8 +896,15 @@ fn power_cuts_on_a_full_disk_in(format: Format, cluster: u32, has_room: bool) {
             if std::env::var("QUICK").is_ok() && n % 3 != 0 {
                 return;
             }
-            let ram = Ram::of(d);
+            let ram = Ram::of(d.clone());
             let now = files(&mut open(&ram, format)).unwrap_or_else(|e| panic!("{format:?}, write {n}: {e:?}"));
+            if let Some(to) = std::env::var_os("DUMP").filter(|_| n % 7 == 0) {
+                let kind = format!("{format:?}-full{cluster}-{has_room}").replace(['(', ')'], "");
+                let to = std::path::Path::new(&to);
+                std::fs::write(to.join(format!("{kind}-{count}.img")), ram.data()).unwrap();
+                std::fs::write(to.join(format!("{kind}-{count}-raw.img")), &d).unwrap();
+                for_others(&to.join(format!("{kind}.txt")), &old, &new);
+            }
             for (k, is) in &new {
                 assert!(now.get(k) == Some(is), "{format:?}, write {n}: {k}");
             }
@@ -1030,6 +1037,42 @@ fn names_another_system_left() {
     let now = files(&mut v).unwrap();
     assert!(now.contains_key("/раз") && !now.keys().any(|k| k.ends_with(' ')));
     v.close().unwrap();
+    drop(v);
+    // Replaced, it is one file and not two by one name.
+    elsewhere(&ram, format, "три ", b"old", &[]);
+    let mut v = open(&ram, format);
+    assert_eq!(v.create(0, "три ", false).unwrap_err().kind(), Kind::Exists);
+    put(&mut v, "/три ", b"new one").unwrap();
+    let mut all = vec![];
+    v.look(0, |_, e| all.push((e.name, e.size))).unwrap();
+    assert_eq!(
+        all.iter().filter(|a| a.0.starts_with("три")).collect::<Vec<_>>(),
+        [&("три ".into(), 7)]
+    );
+    v.close().unwrap();
+}
+
+/// Linux makes two names in different letters on FAT. What is asked for the second does not happen to the first.
+#[test]
+fn two_names_in_different_letters() {
+    let (ram, _) = with_files(Format::Fat16);
+    elsewhere(&ram, Format::Fat16, "Файл.txt", b"first", &[]);
+    elsewhere(&ram, Format::Fat16, "фхйл.txt", b"second", &[]);
+    let mut d = ram.data();
+    let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let at = place(&d, &units("фхйл."));
+    d[at + 2..at + 4].copy_from_slice(&units("а"));
+    let ram = Ram::of(d);
+    let mut v = open(&ram, Format::Fat16);
+    v.create(0, "x", false).unwrap();
+    let before = files(&mut v).unwrap();
+    assert!(before.contains_key("/Файл.txt") && before.contains_key("/файл.txt"));
+    v.look(0, |_, _| ()).unwrap();
+    assert!(v.remove(0, "файл.txt").is_err());
+    v.look(0, |_, _| ()).unwrap();
+    assert!(v.rename(0, "файл.txt", 0, "y", false).is_err());
+    assert!(files(&mut v).unwrap() == before);
+    v.close().unwrap();
 }
 
 /// A name with a slash in it, which only damage makes: it does not lead to a file of the same name in a folder.
@@ -1055,8 +1098,10 @@ fn a_name_with_a_slash() {
             let sum = fs_exfat::primitives::entry_set_checksum(&d[set..set + 96]).to_le_bytes();
             d[set + 2..set + 4].copy_from_slice(&sum);
         }
-        let Ok((mut v, _)) = Plain::open(Ram::of(d), format.size(), format.sector(), true, 1) else {
-            continue;
+        let (mut v, _) = match Plain::open(Ram::of(d), format.size(), format.sector(), true, 1) {
+            Ok(v) => v,
+            Err(_) if format != Format::Fat16 => continue,
+            Err(e) => panic!("{e:?}"),
         };
         let mut odd = None;
         let _ = v.look(0, |id, e| odd = odd.or((e.name == "ab/cd2 й").then_some(id)));
