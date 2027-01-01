@@ -336,14 +336,12 @@ impl<R: Raw> Engine<R> {
         }
     }
 
-    /// Clusters that no file may have, but for the root: the map and the table of letters of exFAT; the first one and how many.
-    pub fn system(&self, cluster: u64) -> Vec<(u64, u64)> {
+    /// Where what no file may have begins, but for the root: the map and the table of letters of exFAT.
+    pub fn system(&self) -> Vec<u64> {
         let Engine::ExFat(v) = self else { return vec![] };
         let all = v.reader().metadata();
         let streams = all.bitmaps.iter().flatten().chain([&all.upcase]);
-        streams
-            .map(|s| (s.first_cluster.into(), s.length.div_ceil(cluster)))
-            .collect()
+        streams.map(|s| s.first_cluster.into()).collect()
     }
 
     pub fn free(&self) -> u64 {

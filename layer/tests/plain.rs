@@ -128,12 +128,15 @@ macro_rules! device {
 device!(fs_core);
 
 fn fresh(format: Format) -> Ram {
+    fresh_with(format, 4096)
+}
+fn fresh_with(format: Format, cluster: u32) -> Ram {
     let ram = Ram::of(vec![0; format.size() as usize]);
     match format {
         Format::ExFat(sector) => {
             let options = fs_exfat::mkfs::FormatOptions {
                 bytes_per_sector: Some(sector),
-                cluster_size: Some(4096),
+                cluster_size: Some(cluster),
                 ..Default::default()
             };
             fs_exfat::mkfs::format(&ram, &options).unwrap();
@@ -507,12 +510,16 @@ fn cuts(format: Format) {
 fn cuts_in(format: Format, each: bool, more: usize) {
     let (ram, mut old) = with_files(format);
     if more > 0 {
-        let mut v = open(&ram, format);
-        for i in 0..more {
-            v.create(0, &format!("x{i}"), false).unwrap();
+        // Past our own way, and first the holes our names have left: ours has to come to the end of the root.
+        let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+        for i in 0..2 {
+            other.create(&format!("имя на две записи {i}")).unwrap();
         }
-        v.close().unwrap();
-        old = files(&mut v).unwrap();
+        for i in 0..more {
+            other.create(&format!("x{i}")).unwrap();
+        }
+        other.unmount().unwrap();
+        old = files(&mut open(&ram, format)).unwrap();
         ram.0.lock().unwrap().log.clear();
     }
     let before = ram.data();
@@ -548,7 +555,7 @@ fn cuts_in(format: Format, each: bool, more: usize) {
                     );
                     std::fs::write(std::path::Path::new(&to).join(name), ram.data()).unwrap();
                 }
-                if n % 7 == 0 {
+                if n % 7 == 0 || more > 0 {
                     put(&mut v, "/после", &bytes(9, 50_000)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                     v.close().unwrap();
                     let after = files(&mut open(&ram, format)).unwrap();
@@ -822,6 +829,96 @@ fn a_folder_has_no_place_for_more() {
     let photos = id(&mut v, "/Фото и й").unwrap();
     v.create(photos, "новый", false).unwrap();
     v.close().unwrap();
+}
+
+/// No place for another name in the root, and our journal is one: files are deleted all the same.
+#[test]
+fn a_full_root() {
+    let (ram, _) = with_files(Format::Fat16);
+    let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
+    while other
+        .create_file(&format!("X{}", other.read_dir("").unwrap().len()))
+        .is_ok()
+    {}
+    other.unmount().unwrap();
+    let mut v = open(&ram, Format::Fat16);
+    v.remove(0, "пустой").unwrap();
+    v.close().unwrap();
+}
+
+/// A file whose chain leads past the end of the disk can be deleted, and so can those after it be replaced.
+#[test]
+fn a_file_with_a_damaged_chain() {
+    for format in [Format::Fat16, Format::Fat32] {
+        let (ram, _) = with_files(format);
+        let data = ram.data();
+        let boot = ntfs_layer::plain::shape::Shape::read(&data[..512], format.size()).unwrap();
+        let first = |name: &[u8]| {
+            let film = place(
+                &data,
+                &"фильм.mov"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<u8>>()[..10],
+            ) - 1
+                + 32;
+            let _ = name;
+            u64::from(u16::from_le_bytes([data[film + 26], data[film + 27]]))
+        };
+        let at = (boot.fat + (first(b"") + 1) * boot.width()) as usize;
+        let mut d = data.clone();
+        for copy in 0..boot.fats {
+            let at = at + (copy * boot.fat_length) as usize;
+            d[at..at + 2].copy_from_slice(&0xFFF0u16.to_le_bytes());
+            if format == Format::Fat32 {
+                d[at + 2..at + 4].copy_from_slice(&0x0FFFu16.to_le_bytes());
+            }
+        }
+        let ram = Ram::of(d);
+        let mut v = open(&ram, format);
+        put(&mut v, "/фильм.mov", b"new").unwrap();
+        put(&mut v, "/пустой", b"new too").unwrap();
+        v.close().unwrap();
+        let now = files(&mut v).unwrap();
+        assert_eq!((now["/фильм.mov"].0, now["/пустой"].0), (3, 7), "{format:?}");
+    }
+}
+
+/// The map of an exFAT volume lies in two pieces, and the volume was not closed.
+#[test]
+fn a_map_in_two_pieces() {
+    let format = Format::ExFat(512);
+    let ram = fresh_with(format, 512);
+    let mut d = ram.data();
+    let s = ntfs_layer::plain::shape::Shape::read(&d[..512], format.size()).unwrap();
+    let root = s.place(s.root) as usize;
+    let entry = (root..).step_by(32).find(|&i| d[i] == 0x81).unwrap();
+    let first = u32::from_le_bytes(d[entry + 20..entry + 24].try_into().unwrap());
+    let link = |n: u32| s.fat as usize + n as usize * 4;
+    let second = u32::from_le_bytes(d[link(first)..link(first) + 4].try_into().unwrap());
+    // The second cluster of it moves to a free place far away.
+    let (far, next) = (2000u32, d[link(second)..link(second) + 4].to_vec());
+    let (from, to) = (s.place(second.into()) as usize, s.place(far.into()) as usize);
+    d.copy_within(from..from + 512, to);
+    d[link(first)..link(first) + 4].copy_from_slice(&far.to_le_bytes());
+    d[link(far)..link(far) + 4].copy_from_slice(&next);
+    let bit = |d: &mut Vec<u8>, n: u32, on: bool| {
+        let at = s.place(first.into()) as usize + ((n - 2) / 8) as usize;
+        d[at] = if on {
+            d[at] | 1 << ((n - 2) % 8)
+        } else {
+            d[at] & !(1 << ((n - 2) % 8))
+        };
+    };
+    bit(&mut d, far, true);
+    bit(&mut d, second, false);
+    mark_open(&mut d, format);
+    let ram = Ram::of(d);
+    assert!(why_only_read(&ram, format).is_none());
+    let mut v = open(&ram, format);
+    put(&mut v, "/первый", &bytes(1, 3_000_000)).unwrap();
+    v.close().unwrap();
+    assert_eq!(files(&mut open(&ram, format)).unwrap()["/первый"].0, 3_000_000);
 }
 
 #[test]

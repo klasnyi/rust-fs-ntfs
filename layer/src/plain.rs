@@ -188,10 +188,8 @@ impl<R: Raw> Plain<R> {
                 .engine
                 .as_ref()
                 .ok_or_else(|| Error::io("the engine has stopped"))?;
-            let root = (shape.root, None);
-            let system = engine.system(shape.cluster).into_iter().map(|s| (s.0, Some(s.1)));
-            for (first, row) in system.chain([root]).filter(|s| s.0 != 0) {
-                let places = shape.chain(&mut disk.get(), first, row)?;
+            for first in engine.system().into_iter().chain([shape.root]).filter(|n| *n != 0) {
+                let places = shape.chain(&mut disk.get(), first, None)?;
                 if take(&disk, &shape, places).is_none() {
                     return Ok(None);
                 }
@@ -327,7 +325,8 @@ impl<R: Raw> Plain<R> {
             v.hide(disk, shape, LOG)
         });
         match made {
-            Err(e) if e.kind() == Kind::NoSpace => return Ok(()),
+            // On the disk or in the root.
+            Err(e) if [Kind::NoSpace, Kind::Range].contains(&e.kind()) => return Ok(()),
             done => done?,
         }
         self.disk.get().commit()?;
@@ -346,8 +345,8 @@ impl<R: Raw> Plain<R> {
         let head: Vec<u8> = (0..HEAD / 32)
             .flat_map(|i| Sha256::digest(format!("{time} {place} {i}")))
             .collect();
-        pieces(&log, 0, HEAD, |at, r| g.raw.write(at, &head[r]))?;
-        g.raw.barrier()?;
+        g.hear(|raw| pieces(&log, 0, HEAD, |at, r| raw.write(at, &head[r])))?;
+        g.barrier()?;
         g.forget();
         let sector = g.sector();
         g.journal = Journal::new(log, sector, &head);
@@ -500,11 +499,11 @@ impl<R: Raw> Plain<R> {
         let room = g.journal.as_ref().map_or(512, |j| j.room() as u64) / 4;
         let in_sector = g.sector() as u64 / shape.width();
         let (mut all, mut left, mut used) = (vec![], need, 0);
-        for (from, to) in shape
-            .chain(&mut g, e.first, e.in_a_row.then_some(need))?
-            .into_iter()
-            .rev()
-        {
+        // Of a damaged chain the engine gives back what it can.
+        let places = shape
+            .chain(&mut g, e.first, e.in_a_row.then_some(need))
+            .unwrap_or_default();
+        for (from, to) in places.into_iter().rev() {
             let mut n = (to - from) / shape.cluster;
             while n > 0 {
                 // So many sectors of the table, with its copy.
@@ -540,7 +539,11 @@ impl<R: Raw> Plain<R> {
                 if is_folder && !self.engine()?.list(&was)?.is_empty() {
                     return Err(Error::not_empty(was));
                 }
-                let aside = join(parent(&from).0, "0");
+                // What could not be deleted before may still have that name.
+                let mut aside = join(parent(&from).0, "0");
+                while self.engine()?.stat(&aside).is_ok() {
+                    aside.push('0');
+                }
                 self.act(|v, _, _| {
                     v.rename(&was, &aside)?;
                     v.rename(&from, &to)
@@ -643,9 +646,11 @@ fn mend_root<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<()> {
                 .map(|(i, e)| (from + i as u64 * 32, e.to_vec())),
         );
     }
-    let (mut i, mut halves) = (0, vec![]);
-    while i < entries.len() && entries[i].1[0] != 0 {
+    let (mut i, mut halves, mut is_past) = (0, vec![], false);
+    while i < entries.len() {
         let e = &entries[i].1;
+        // Nobody reads what is behind the end, but with something in use there the engine makes no name.
+        is_past |= e[0] == 0;
         let set = entries.get(i..i + 1 + usize::from(e[1]));
         let is_whole = e[0] == 0x85
             && set.is_some_and(|set| {
@@ -656,7 +661,7 @@ fn mend_root<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<()> {
         match e[0] {
             0x85 if is_whole => i += usize::from(e[1]),
             0x85 | 0xC0 | 0xC1 if is_ours(e) => halves.push(i),
-            0x85 | 0xC0 | 0xC1 => return Ok(()),
+            0x85 | 0xC0 | 0xC1 if !is_past => return Ok(()),
             _ => {}
         }
         i += 1;

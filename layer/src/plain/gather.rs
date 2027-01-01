@@ -220,7 +220,7 @@ impl<R: Raw> Gather<R> {
     }
 
     /// A failure of the disk is remembered.
-    fn hear<T>(&mut self, act: impl FnOnce(&mut R) -> Result<T>) -> Result<T> {
+    pub fn hear<T>(&mut self, act: impl FnOnce(&mut R) -> Result<T>) -> Result<T> {
         if self.broken {
             return Err("the disk has failed".into());
         }
@@ -228,7 +228,7 @@ impl<R: Raw> Gather<R> {
         self.broken = done.is_err();
         done
     }
-    fn barrier(&mut self) -> Result<()> {
+    pub fn barrier(&mut self) -> Result<()> {
         self.hear(R::barrier)
     }
 
@@ -401,7 +401,15 @@ impl<R: Raw> Gather<R> {
         let changes =
             |a: &[u8], b: &[u8]| (s.link(if back { b } else { a }) == 0) && (s.link(if back { a } else { b }) != 0);
         let mut b: Vec<u8> = both
-            .flat_map(|(a, b)| if changes(a, b) { end } else { a })
+            .flat_map(|(a, b)| {
+                if changes(a, b) {
+                    end
+                } else if back {
+                    b
+                } else {
+                    a
+                }
+            })
             .copied()
             .collect();
         self.stamp(at, &mut b, true);
