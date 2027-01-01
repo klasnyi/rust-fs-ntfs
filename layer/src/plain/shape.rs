@@ -31,7 +31,7 @@ pub struct Shape {
 }
 
 /// The chain ends here, or the cluster is bad.
-pub const LAST: u64 = 0x0FFF_FFF7;
+pub const LAST: u64 = 0xFFFF_FFF7;
 
 fn number(b: &[u8], at: usize, len: usize) -> u64 {
     b[at..at + len].iter().rev().fold(0, |n, x| n << 8 | u64::from(*x))
@@ -129,13 +129,15 @@ impl Shape {
 
     /// A number from the table, `LAST` or more for any end of a chain.
     pub fn link(&self, b: &[u8]) -> u64 {
-        match self.format {
-            Format::Fat16 => match number(b, 0, 2) {
-                n @ 0xFFF7.. => n | 0x0FFF_0000,
-                n => n,
-            },
-            // The end of a chain in exFAT has all the bits set.
-            _ => number(b, 0, 4) & 0x0FFF_FFFF,
+        let (n, last) = match self.format {
+            Format::ExFat => return number(b, 0, 4),
+            Format::Fat16 => (number(b, 0, 2), 0xFFF7),
+            Format::Fat32 => (number(b, 0, 4) & 0x0FFF_FFFF, 0x0FFF_FFF7),
+        };
+        if n < last {
+            n
+        } else {
+            n - last + LAST
         }
     }
 
@@ -194,5 +196,29 @@ impl Shape {
             }
         }
         Err(wrong())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_has_all_its_bits() {
+        let mut boot = vec![0; 512];
+        boot[3..11].copy_from_slice(b"EXFAT   ");
+        (boot[80], boot[86], boot[91], boot[92], boot[96], boot[108], boot[110]) = (128, 1, 1, 100, 2, 9, 1);
+        let mut s = Shape::read(&boot, 1 << 40).expect("a volume");
+        for (format, bytes, is) in [
+            (Format::ExFat, 0x1000_0005u32, 0x1000_0005),
+            (Format::ExFat, 0xFFFF_FFFF, 0xFFFF_FFFF),
+            (Format::Fat32, 0x1000_0005, 5),
+            (Format::Fat32, 0x0FFF_FFF8, 0xFFFF_FFF8),
+            (Format::Fat16, 0xFFFF, 0xFFFF_FFFF),
+            (Format::Fat16, 0xFFF6, 0xFFF6),
+        ] {
+            s.format = format;
+            assert_eq!(s.link(&bytes.to_le_bytes()), is, "{format:?} {bytes:#x}");
+        }
     }
 }

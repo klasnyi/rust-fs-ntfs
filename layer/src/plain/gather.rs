@@ -54,7 +54,11 @@ pub struct Gather<R> {
     pub deaf: bool,
     /// The disk is marked as not closed.
     pub marked: bool,
+    /// Only one of its two marks says so.
+    pub half_marked: bool,
     unordered: bool,
+    /// The disk has refused something: what has gone past the queue may be lost, so nothing is written any more, and the mark stays.
+    broken: bool,
     /// exFAT keeps in its first sector how full it is, in hundredths: as the engine has told it last.
     full: Option<u8>,
     cache: HashMap<u64, Vec<u8>>,
@@ -83,7 +87,9 @@ impl<R: Raw> Gather<R> {
             commit_first: false,
             deaf: false,
             marked: false,
+            half_marked: false,
             unordered: false,
+            broken: false,
             full: None,
             cache: HashMap::new(),
         })
@@ -210,7 +216,20 @@ impl<R: Raw> Gather<R> {
             self.cache.remove(&from);
             from += block;
         }
-        self.raw.write(at, data)
+        self.hear(|raw| raw.write(at, data))
+    }
+
+    /// A failure of the disk is remembered.
+    fn hear<T>(&mut self, act: impl FnOnce(&mut R) -> Result<T>) -> Result<T> {
+        if self.broken {
+            return Err("the disk has failed".into());
+        }
+        let done = act(&mut self.raw);
+        self.broken = done.is_err();
+        done
+    }
+    fn barrier(&mut self) -> Result<()> {
+        self.hear(R::barrier)
     }
 
     /// The disk as the engine left it, but always closed: the marks are made here.
@@ -228,9 +247,10 @@ impl<R: Raw> Gather<R> {
                     *b = if on { *b | mask } else { *b & !mask };
                 }
             };
-            set(s.mark().0 as u64, s.mark().1, false);
+            // And so is what the disk has told of its own errors: whoever has opened the volume knows it.
+            set(s.mark().0 as u64, s.mark().1 | s.mark().1 << 1, false);
             if let Some((place, mask)) = s.second_mark() {
-                (0..s.fats).for_each(|i| set(place + i * s.fat_length, mask, true));
+                (0..s.fats).for_each(|i| set(place + i * s.fat_length, mask | mask >> 1, true));
             }
         }
         Ok(())
@@ -250,8 +270,8 @@ impl<R: Raw> Gather<R> {
     }
 
     pub fn write(&mut self, at: u64, data: &[u8]) -> Result<()> {
-        if self.deaf {
-            return Err("the engine is let go".into());
+        if self.deaf || self.broken {
+            return Err("nothing is written any more".into());
         }
         self.inside(at, data.len())?;
         self.touched = true;
@@ -370,16 +390,18 @@ impl<R: Raw> Gather<R> {
         Some(one.collect())
     }
 
-    /// A part of the table of FAT where every cluster taken into use is a chain of its own. Without the journal it goes first: half
-    /// of a new chain would lead to a cluster that is free, and to such a volume the engine does not write.
-    fn alone(&self, at: u64, old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
+    /// A part of the table of FAT where every cluster that is taken into use, or given back, is a chain of its own. Without the journal
+    /// this is a step between: half of a chain would lead to a cluster that is free, and to such a volume the engine does not write.
+    fn alone(&self, at: u64, old: &[u8], new: &[u8], back: bool) -> Option<Vec<u8>> {
         let s = self.shape.as_ref().filter(|s| s.format != Format::ExFat)?;
         self.first_in(at)?;
         let width = s.width() as usize;
         let end = &0x0FFF_FFFFu32.to_le_bytes()[..width];
         let both = old.chunks_exact(width).zip(new.chunks_exact(width));
+        let changes =
+            |a: &[u8], b: &[u8]| (s.link(if back { b } else { a }) == 0) && (s.link(if back { a } else { b }) != 0);
         let mut b: Vec<u8> = both
-            .flat_map(|(a, b)| if s.link(a) == 0 && s.link(b) != 0 { end } else { a })
+            .flat_map(|(a, b)| if changes(a, b) { end } else { a })
             .copied()
             .collect();
         self.stamp(at, &mut b, true);
@@ -402,13 +424,14 @@ impl<R: Raw> Gather<R> {
         count(new) - count(old)
     }
 
-    /// Everything so far is on the disk when this returns. After an error it all still waits, and can be tried again.
+    /// Everything so far is on the disk when this returns. After an error nothing is written any more: a drive that has lost its cache
+    /// has lost content that does not wait here.
     pub fn commit(&mut self) -> Result<()> {
         let waiting = std::mem::take(&mut self.waiting);
         match self.write_out(&waiting) {
             Ok(()) => self.notes = 0,
             Err(e) => {
-                (self.waiting, self.unordered) = (waiting, true);
+                self.waiting = waiting;
                 return Err(e);
             }
         }
@@ -420,7 +443,7 @@ impl<R: Raw> Gather<R> {
         self.unordered |= content.clone().next().is_some();
         self.write_runs(content.map(|(&at, w)| (at, &w.data[..])))?;
         if self.unordered {
-            self.raw.barrier()?;
+            self.barrier()?;
             self.unordered = false;
         }
         let mut notes = vec![];
@@ -442,6 +465,7 @@ impl<R: Raw> Gather<R> {
             return Ok(());
         }
         self.mark(true)?;
+        let mut written = false;
         if let Some(mut j) = self.journal.take() {
             // The mark has just changed a part of the table.
             let changes: Vec<Change> = notes
@@ -457,27 +481,25 @@ impl<R: Raw> Gather<R> {
                     }
                 })
                 .collect();
-            let done = match changes.len() <= j.room() {
-                true => j.write(&mut self.raw, &changes),
-                false => j.erase(&mut self.raw),
-            };
+            written = changes.len() <= j.room();
+            let done = self.hear(|raw| if written { j.write(raw, &changes) } else { j.erase(raw) });
             self.journal = Some(j);
             done?;
-            self.raw.barrier()?;
+            self.barrier()?;
         }
-        if self.journal.is_none() {
+        if !written {
             let alone: Vec<_> = notes
                 .iter()
-                .filter_map(|n| Some((n.0, self.alone(n.0, &n.1, &n.3)?)))
+                .filter_map(|n| Some((n.0, self.alone(n.0, &n.1, &n.3, false)?)))
                 .collect();
             if !alone.is_empty() {
                 self.write_runs(alone.iter().map(|n| (n.0, &n.1[..])))?;
-                self.raw.barrier()?;
+                self.barrier()?;
             }
         }
         let table = notes.iter().filter_map(|n| Some((n.0, n.2.as_deref()?)));
         self.write_runs(table)?;
-        self.raw.barrier()?;
+        self.barrier()?;
         let (mut more, less): (Vec<_>, Vec<_>) = notes
             .iter()
             .filter(|n| n.2.is_none())
@@ -488,12 +510,22 @@ impl<R: Raw> Gather<R> {
         for some in [more, less] {
             if !some.is_empty() {
                 self.write_runs(some.into_iter().map(|n| (n.0, n.1)))?;
-                self.raw.barrier()?;
+                self.barrier()?;
+            }
+        }
+        if !written {
+            let alone = notes
+                .iter()
+                .filter_map(|n| Some((n.0, self.alone(n.0, n.2.as_deref()?, &n.3, true)?)));
+            let alone: Vec<_> = alone.collect();
+            if !alone.is_empty() {
+                self.write_runs(alone.iter().map(|n| (n.0, &n.1[..])))?;
+                self.barrier()?;
             }
         }
         let back = notes.iter().filter(|n| n.2.as_ref().is_some_and(|b| *b != n.3));
         self.write_runs(back.map(|n| (n.0, &n.3[..])))?;
-        self.raw.barrier()?;
+        self.barrier()?;
         for (at, _, _, new) in notes.iter().filter(|n| n.2.is_some()) {
             self.count_in(*at, new);
         }
@@ -516,7 +548,7 @@ impl<R: Raw> Gather<R> {
 
     /// Marks the disk as not closed, or as closed.
     fn mark(&mut self, open: bool) -> Result<()> {
-        if self.marked == open {
+        if self.marked == open && !self.half_marked {
             return Ok(());
         }
         let shape = self.shape.clone().ok_or("the format is not known")?;
@@ -536,23 +568,29 @@ impl<R: Raw> Gather<R> {
                 g.stamp(at, &mut b, open);
                 g.write_disk(at, &b)?;
             }
-            g.raw.barrier()
+            g.barrier()
         };
         if !open {
             second(self)?;
         }
         self.write_disk(0, &first)?;
-        self.raw.barrier()?;
+        self.barrier()?;
         if open {
             second(self)?;
         }
-        self.marked = open;
+        (self.marked, self.half_marked) = (open, false);
         Ok(())
     }
 
     /// Everything is on the disk, and it is marked as closed until something changes.
     pub fn close(&mut self) -> Result<()> {
         self.commit()?;
+        if let Some(mut j) = self.journal.take_if(|_| self.marked) {
+            // What is written down is done. Another computer may change the same places now, and it must not be made again over that.
+            let done = self.hear(|raw| j.erase(raw));
+            self.journal = Some(j);
+            done?;
+        }
         self.mark(false)
     }
 }

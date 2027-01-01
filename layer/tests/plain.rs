@@ -2,9 +2,10 @@
 
 use fs_ntfs::error::{Error, Kind};
 use ntfs_layer::disk::Raw;
+use ntfs_layer::open::OnlyRead;
 use ntfs_layer::plain::{Plain, LOG};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 type Files = BTreeMap<String, (u64, [u8; 32])>;
@@ -40,6 +41,9 @@ struct Inside {
     log: Vec<Option<(u64, Vec<u8>)>>,
     writes_left: Option<usize>,
     own: Vec<(u64, u64)>,
+    /// The barrier that fails: what was written since the one before is lost, as with a drive that has dropped its cache.
+    bad_barrier: Option<usize>,
+    kept: Vec<(u64, Vec<u8>)>,
 }
 #[derive(Clone, Default)]
 struct Ram(Arc<Mutex<Inside>>, Vec<(u64, u64)>);
@@ -72,12 +76,27 @@ impl Raw for Ram {
             !s.own.iter().any(|(a, e)| at < *e && *a < at + b.len() as u64),
             "a write to what is not ours"
         );
+        if s.bad_barrier.is_some() {
+            let was = s.data[at as usize..at as usize + b.len()].to_vec();
+            s.kept.push((at, was));
+        }
         s.data[at as usize..at as usize + b.len()].copy_from_slice(b);
         s.log.push(Some((at, b.to_vec())));
         Ok(())
     }
     fn barrier(&mut self) -> Result<(), String> {
-        self.0.lock().unwrap().log.push(None);
+        let mut s = self.0.lock().unwrap();
+        s.log.push(None);
+        let kept = std::mem::take(&mut s.kept);
+        if let Some(n) = s.bad_barrier {
+            s.bad_barrier = n.checked_sub(1);
+            if n == 0 {
+                kept.into_iter()
+                    .rev()
+                    .for_each(|(at, was)| s.data[at as usize..at as usize + was.len()].copy_from_slice(&was));
+                return Err("the cache is lost".into());
+            }
+        }
         Ok(())
     }
     fn own(&self) -> &[(u64, u64)] {
@@ -286,6 +305,8 @@ fn names_and_numbers() {
     for format in ALL {
         let (ram, _) = with_files(format);
         let mut v = open(&ram, format);
+        v.create(0, "папка", true).unwrap();
+        assert!(id(&mut v, LOG).is_none() && id(&mut v, "папка").is_some());
         let (photos, film) = (id(&mut v, "/Фото и й").unwrap(), id(&mut v, "/фильм.mov").unwrap());
         let inside = id(&mut v, "/Фото и й/Внутри").unwrap();
         let deep = id(&mut v, "/Фото и й/Внутри/длинное имя файла номер 1.txt").unwrap();
@@ -435,7 +456,9 @@ fn judge(now: &Files, old: &Files, new: &Files, what: &str) {
 }
 
 /// The disk after every moment the power may go off at. Writes between two barriers may come in any order, and the last one may be torn.
-fn states(before: &[u8], log: &[Option<(u64, Vec<u8>)>], mut look: impl FnMut(usize, Vec<u8>)) {
+fn states(format: Format, before: &[u8], log: &[Option<(u64, Vec<u8>)>], mut look: impl FnMut(usize, Vec<u8>)) {
+    // A sector is written whole or not at all.
+    let sector = format.sector() as usize;
     let (mut disk, mut waiting): (Vec<u8>, Vec<&(u64, Vec<u8>)>) = (before.to_vec(), vec![]);
     let make =
         |d: &mut Vec<u8>, w: &(u64, Vec<u8>), n: usize| d[w.0 as usize..w.0 as usize + n].copy_from_slice(&w.1[..n]);
@@ -450,7 +473,7 @@ fn states(before: &[u8], log: &[Option<(u64, Vec<u8>)>], mut look: impl FnMut(us
             // In order, the last one in half; and all but this one.
             let mut d = disk.clone();
             waiting[..i].iter().for_each(|w| make(&mut d, w, w.1.len()));
-            make(&mut d, waiting[i], waiting[i].1.len() / 1024 * 512);
+            make(&mut d, waiting[i], waiting[i].1.len() / 2 / sector * sector);
             look(n, d);
             if waiting.len() > 1 {
                 let mut d = disk.clone();
@@ -462,15 +485,36 @@ fn states(before: &[u8], log: &[Option<(u64, Vec<u8>)>], mut look: impl FnMut(us
                 look(n, d);
             }
         }
+        // And twice any of them.
+        for turn in 0..2 * usize::from(waiting.len() > 2) {
+            let dice = bytes((n * 2 + turn) as u64, waiting.len());
+            let mut d = disk.clone();
+            waiting
+                .iter()
+                .zip(dice)
+                .filter(|(_, x)| x % 2 == 0)
+                .for_each(|(w, _)| make(&mut d, w, w.1.len()));
+            look(n, d);
+        }
         waiting.drain(..).for_each(|w| make(&mut disk, w, w.1.len()));
     }
 }
 
 fn cuts(format: Format) {
-    [false, true].into_iter().for_each(|each| cuts_in(format, each));
+    [false, true].into_iter().for_each(|each| cuts_in(format, each, 0));
 }
-fn cuts_in(format: Format, each: bool) {
-    let (ram, old) = with_files(format);
+/// `more`: so many names more lie in the root before, and ours comes to another place of a sector.
+fn cuts_in(format: Format, each: bool, more: usize) {
+    let (ram, mut old) = with_files(format);
+    if more > 0 {
+        let mut v = open(&ram, format);
+        for i in 0..more {
+            v.create(0, &format!("x{i}"), false).unwrap();
+        }
+        v.close().unwrap();
+        old = files(&mut v).unwrap();
+        ram.0.lock().unwrap().log.clear();
+    }
     let before = ram.data();
     let mut v = open(&ram, format);
     work(&mut v, each).unwrap();
@@ -486,7 +530,7 @@ fn cuts_in(format: Format, each: bool) {
         });
     }
     let (mut count, mut refused, mut healed, mut foreign, mut torn) = (0, 0, 0, 0, 0);
-    states(&before, &log, |n, d| {
+    states(format, &before, &log, |n, d| {
         count += 1;
         // For us: it is put right, can be worked with, and nothing is lost.
         let what = format!("{format:?}, write {n}");
@@ -495,6 +539,15 @@ fn cuts_in(format: Format, each: bool) {
             Ok((mut v, None)) => {
                 healed += 1;
                 judge(&files(&mut v).unwrap(), &old, &new, &what);
+                // For macOS to look at: `DUMP` is a folder.
+                if let Some(to) = std::env::var_os("DUMP").filter(|_| n % 5 == 0) {
+                    v.close().unwrap();
+                    let name = format!(
+                        "{}-{each}-{more}-{count}.img",
+                        format!("{format:?}").replace(['(', ')'], "")
+                    );
+                    std::fs::write(std::path::Path::new(&to).join(name), ram.data()).unwrap();
+                }
                 if n % 7 == 0 {
                     put(&mut v, "/после", &bytes(9, 50_000)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                     v.close().unwrap();
@@ -528,9 +581,16 @@ fn cuts_in(format: Format, each: bool) {
             }
         }
     });
-    println!("{format:?} {each}: states {count}, put right {healed}, refused {refused}; without the journal {foreign}, torn names {torn}");
+    println!("{format:?} {each} {more}: states {count}, put right {healed}, refused {refused}; without the journal {foreign}, torn names {torn}");
     assert!(count > 40 && torn * 5 < foreign, "{count} {torn} {foreign}");
     assert_eq!(refused, 0, "{format:?}");
+}
+/// The name of our journal in every place of a sector: only it is made and deleted without a journal.
+#[test]
+fn power_cuts_and_the_place_of_our_name() {
+    std::thread::scope(|s| {
+        (1..7).for_each(|more| drop(s.spawn(move || cuts_in(Format::ExFat(512), false, more))));
+    });
 }
 #[test]
 fn power_cuts_exfat() {
@@ -547,6 +607,341 @@ fn power_cuts_fat16() {
 #[test]
 fn power_cuts_fat32() {
     cuts(Format::Fat32);
+}
+
+fn mark_open(d: &mut [u8], format: Format) {
+    let (byte, mask) = match format {
+        Format::ExFat(_) => (106, 2),
+        Format::Fat16 => (37, 1),
+        Format::Fat32 => (65, 1),
+    };
+    d[byte] |= mask;
+}
+fn place(d: &[u8], what: &[u8]) -> usize {
+    d.windows(what.len()).position(|w| w == what).expect("it is there")
+}
+fn why_only_read(ram: &Ram, format: Format) -> Option<OnlyRead> {
+    Plain::open(ram.clone(), format.size(), format.sector(), true, number(ram))
+        .unwrap()
+        .1
+}
+
+/// Somebody has pulled the disk out: if all of it is whole, it is written to, and the mark goes. If a cluster has two files, or is
+/// told to be free, it is only read, and nothing is written.
+#[test]
+fn a_volume_that_was_not_closed() {
+    for format in ALL {
+        let (ram, all) = with_files(format);
+        let mut whole = ram.data();
+        mark_open(&mut whole, format);
+        let other = Ram::of(whole.clone());
+        let mut v = open(&other, format);
+        v.rest().unwrap();
+        assert_eq!(files(&mut v).unwrap(), all, "{format:?}");
+        drop(v);
+        assert_eq!(other.data(), ram.data(), "{format:?}: only the mark is taken off");
+        // «снимок 1.jpg» begins where the film does.
+        let name: Vec<u8> = "фильм.mov".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let small: Vec<u8> = "пустой".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut two = whole.clone();
+        if let Format::ExFat(_) = format {
+            let (film, empty) = (place(&two, &name) - 2 - 32, place(&two, &small) - 2 - 32);
+            two.copy_within(film + 20..film + 24, empty + 20);
+            (two[empty + 1], two[empty + 8], two[empty + 24]) = (3, 1, 1);
+            let set = empty - 32;
+            let sum = (0..96)
+                .filter(|i| ![2, 3].contains(i))
+                .fold(0u16, |s, i| s.rotate_right(1).wrapping_add(two[set + i].into()));
+            two[set + 2..set + 4].copy_from_slice(&sum.to_le_bytes());
+        } else {
+            // The short entry follows the long name; only the first letters of it lie together.
+            let (film, empty) = (place(&two, &name[..10]) - 1 + 32, place(&two, &small[..10]) - 1 + 32);
+            two.copy_within(film + 26..film + 28, empty + 26);
+            two[empty + 28] = 1;
+        }
+        let other = Ram::of(two);
+        assert!(
+            matches!(why_only_read(&other, format), Some(OnlyRead::NotClosed)),
+            "{format:?}: a cluster of two files"
+        );
+        let (mut v, _) = Plain::open(other.clone(), format.size(), format.sector(), true, number(&other)).unwrap();
+        assert_eq!(v.create(0, "нельзя", false).unwrap_err().kind(), Kind::Refused);
+        assert_eq!(v.remove(0, "пустой").unwrap_err().kind(), Kind::Refused);
+        v.close().unwrap();
+        assert_eq!(other.0.lock().unwrap().log.iter().flatten().count(), 0, "{format:?}");
+    }
+}
+
+/// The volume was closed, and another computer has worked with it and was cut off: what we have written down before is not made again.
+#[test]
+fn what_others_have_written_stays() {
+    for format in ALL {
+        let (ram, _) = with_files(format);
+        let mut v = open(&ram, format);
+        put(&mut v, "/первый", &bytes(70, 90_000)).unwrap();
+        v.rest().unwrap();
+        remove(&mut v, "/первый").unwrap();
+        v.rest().unwrap();
+        drop(v);
+        let (path, data) = ("Фото и й/чужой", bytes(71, 90_000));
+        if let Format::ExFat(_) = format {
+            let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+            other.write_file(path, &data).unwrap();
+            other.flush().unwrap();
+            std::mem::forget(other);
+        } else {
+            let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
+            let f = other.create_file(path).unwrap();
+            other.write(&f, 0, &data).unwrap();
+            other.flush().unwrap();
+            std::mem::forget(other);
+        }
+        let mut v = open(&ram, format);
+        put(&mut v, "/ещё", &bytes(72, 3_000_000)).unwrap();
+        v.close().unwrap();
+        let now = files(&mut open(&ram, format)).unwrap();
+        assert_eq!(
+            now["/Фото и й/чужой"].1,
+            <[u8; 32]>::from(Sha256::digest(&data)),
+            "{format:?}"
+        );
+    }
+}
+
+/// A part of a file is written over: with the journal it is all there or not at all.
+#[test]
+fn power_cuts_in_a_file_changed_in_place() {
+    std::thread::scope(|s| {
+        ALL.iter()
+            .for_each(|f| drop(s.spawn(|| power_cuts_in_a_file_changed_in_place_in(*f))))
+    });
+}
+fn power_cuts_in_a_file_changed_in_place_in(format: Format) {
+    {
+        let (ram, old) = with_files(format);
+        let mut v = open(&ram, format);
+        v.create(0, "начало", false).unwrap();
+        v.sync().unwrap();
+        let before = ram.data();
+        ram.0.lock().unwrap().log.clear();
+        let film = id(&mut v, "/фильм.mov").unwrap();
+        v.write(film, 0, &bytes(74, 200_000)).unwrap();
+        v.sync().unwrap();
+        let new = files(&mut v).unwrap();
+        let log = std::mem::take(&mut ram.0.lock().unwrap().log);
+        let mut seen = HashSet::new();
+        states(format, &before, &log, |n, d| {
+            let ram = Ram::of(d);
+            let now = files(&mut open(&ram, format)).unwrap()["/фильм.mov"];
+            assert!(
+                now == old["/фильм.mov"] || now == new["/фильм.mov"],
+                "{format:?}, write {n}"
+            );
+            seen.insert(now);
+        });
+        assert_eq!(seen.len(), 2, "{format:?}");
+    }
+}
+
+/// No room for the journal: only the order of the steps is left, and a file in many pieces is deleted.
+#[test]
+fn power_cuts_on_a_full_disk() {
+    std::thread::scope(|s| {
+        ALL.iter()
+            .for_each(|f| drop(s.spawn(|| power_cuts_on_a_full_disk_in(*f))))
+    });
+}
+fn power_cuts_on_a_full_disk_in(format: Format) {
+    {
+        let (ram, _) = with_files(format);
+        let mut v = open(&ram, format);
+        // A film in many pieces: every other small file goes, and it takes their places.
+        let most = v.free().unwrap() as usize - (3 << 20);
+        let count = most / 2 / 65536;
+        let folder = v.create(0, "мелкие", true).unwrap();
+        for i in 0..count {
+            let f = v.create(folder, &i.to_string(), false).unwrap();
+            v.write(f, 0, &bytes(i as u64, 65536)).unwrap();
+        }
+        let left = v.free().unwrap() as usize;
+        put(&mut v, "/большой", &vec![5; left - (1 << 20)]).unwrap();
+        (0..count)
+            .step_by(2)
+            .for_each(|i| v.remove(folder, &i.to_string()).unwrap());
+        put(&mut v, "/в кусках", &vec![6; count / 2 * 65536]).unwrap();
+        remove(&mut v, "/.silidisk-files-x").unwrap();
+        v.close().unwrap();
+        let (before, old) = (ram.data(), files(&mut v).unwrap());
+        drop(v);
+        ram.0.lock().unwrap().log.clear();
+        let mut v = open(&ram, format);
+        remove(&mut v, "/в кусках").unwrap();
+        // There is no other place for it than that of the one just deleted.
+        put(&mut v, "/новый", &vec![7; count / 2 * 65536]).unwrap();
+        remove(&mut v, "/.silidisk-files-x").unwrap();
+        v.close().unwrap();
+        let mut new = files(&mut v).unwrap();
+        let last = new.remove("/новый").unwrap();
+        let log = std::mem::take(&mut ram.0.lock().unwrap().log);
+        let mut count = 0;
+        states(format, &before, &log, |n, d| {
+            count += 1;
+            // To take a protection out of the code, every third one is enough.
+            if std::env::var("QUICK").is_ok() && n % 3 != 0 {
+                return;
+            }
+            let ram = Ram::of(d);
+            let now = files(&mut open(&ram, format)).unwrap_or_else(|e| panic!("{format:?}, write {n}: {e:?}"));
+            for (k, is) in &new {
+                assert!(now.get(k) == Some(is), "{format:?}, write {n}: {k}");
+            }
+            let known =
+                |k: &String, is| old.get(k) == Some(is) || k.starts_with("/.silidisk") || k == "/новый" && *is == last;
+            for (k, is) in &now {
+                assert!(known(k, is), "{format:?}, write {n}: {k}");
+            }
+        });
+        assert!(count > 5, "{format:?}: {count}");
+    }
+}
+
+#[test]
+fn a_folder_has_no_place_for_more() {
+    let (ram, _) = with_files(Format::Fat16);
+    let mut v = open(&ram, Format::Fat16);
+    let refused = (0..300).find_map(|i| {
+        v.create(
+            0,
+            &format!("очень длинное имя файла, который не поместится, {i}"),
+            false,
+        )
+        .err()
+    });
+    assert_eq!(refused.map(|e| e.kind()), Some(Kind::Range));
+    // And the work goes on in another one.
+    let photos = id(&mut v, "/Фото и й").unwrap();
+    v.create(photos, "новый", false).unwrap();
+    v.close().unwrap();
+}
+
+#[test]
+fn small_things() {
+    for format in ALL {
+        let (ram, _) = with_files(format);
+        let mut v = open(&ram, format);
+        // An old number leads nowhere.
+        let f = v.create(0, "один", false).unwrap();
+        v.remove(0, "один").unwrap();
+        let other = v.create(0, "другой", false).unwrap();
+        v.write(other, 0, b"12345").unwrap();
+        assert_ne!(f, other);
+        assert_eq!(v.read(f, 0, &mut [0; 4]).unwrap_err().kind(), Kind::NotFound);
+        // Names that only some programs take for one.
+        for name in ["Strasse.txt", "Straße.txt", "Οδός", "ΟΔΌΣ 2"] {
+            put(&mut v, &format!("/{name}"), name.as_bytes()).unwrap_or_else(|e| panic!("{format:?} {name}: {e:?}"));
+        }
+        let now = files(&mut v).unwrap();
+        assert!(
+            now.contains_key("/Straße.txt") && now.contains_key("/Strasse.txt"),
+            "{format:?}"
+        );
+        // A new folder is of this very minute.
+        v.create(0, "папка", true).unwrap();
+        let (mut made, time) = (
+            0,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        );
+        v.look(0, |_, e| {
+            made = if e.name == "папка" {
+                e.created / 1_000_000_000
+            } else {
+                made
+            }
+        })
+        .unwrap();
+        assert!((time - made).abs() < 60, "{format:?}: {made} {time}");
+        v.close().unwrap();
+        drop(v);
+        // A journal of another length, from another version of the app.
+        if let Format::ExFat(_) = format {
+            let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+            other.write_file(LOG, &[1; 1000]).unwrap();
+            other.unmount().unwrap();
+        } else {
+            let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
+            let f = other.create_file(LOG).unwrap();
+            other.write(&f, 0, &[1; 1000]).unwrap();
+            other.unmount().unwrap();
+        }
+        let mut v = open(&ram, format);
+        put(&mut v, "/после", b"1").unwrap_or_else(|e| panic!("{format:?}: {e:?}"));
+        v.close().unwrap();
+        // The disk has told of its own errors.
+        let mut d = ram.data();
+        let (byte, mask) = if let Format::ExFat(_) = format {
+            (106, 4)
+        } else {
+            (if format == Format::Fat16 { 37 } else { 65 }, 2)
+        };
+        d[byte] |= mask;
+        assert!(
+            matches!(why_only_read(&Ram::of(d), format), Some(OnlyRead::Damaged)),
+            "{format:?}"
+        );
+    }
+}
+
+/// The drive has failed once and lost what it had not written yet. After that nothing may be called done.
+#[test]
+fn a_barrier_fails() {
+    std::thread::scope(|s| ALL.iter().for_each(|f| drop(s.spawn(|| a_barrier_fails_in(*f)))));
+}
+fn a_barrier_fails_in(format: Format) {
+    {
+        for bad in 0..9 {
+            let (ram, old) = with_files(format);
+            let mut v = open(&ram, format);
+            put(&mut v, "/начало", b"1").unwrap();
+            v.sync().unwrap();
+            ram.0.lock().unwrap().bad_barrier = Some(bad);
+            let new = bytes(73, 3_000_000);
+            let done = put(&mut v, "/фильм.mov", &new).and_then(|()| v.sync());
+            let rest = v.rest();
+            drop(v);
+            ram.0.lock().unwrap().bad_barrier = None;
+            let what = format!("{format:?}, barrier {bad}: {done:?} {rest:?}");
+            let now = files(&mut open(&ram, format)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let sums = [old["/фильм.mov"].1, Sha256::digest(&new).into()];
+            assert!(
+                sums.contains(&now["/фильм.mov"].1),
+                "{what}: the film is neither the old one nor the new one"
+            );
+        }
+    }
+}
+
+/// What BitLocker keeps for itself is in use in every volume locked by Windows. If it is not, the next file would lie over it.
+#[test]
+fn what_belongs_to_bitlocker() {
+    for format in ALL {
+        let (ram, _) = with_files(format);
+        let free = (format.size() - (3 << 20)) / 4096 * 4096;
+        let other = Ram(ram.0.clone(), vec![(free, free + 65536)]);
+        assert!(
+            matches!(why_only_read(&other, format), Some(OnlyRead::Damaged)),
+            "{format:?}"
+        );
+        // The film is in use: with its place for that of BitLocker everything goes on, and nothing is written there.
+        let film = place(&ram.data(), &bytes(7, 106_496)[102_400..]) as u64;
+        let other = Ram(ram.0.clone(), vec![(film, film + 65536)]);
+        ram.0.lock().unwrap().own = vec![(film, film + 65536)];
+        let mut v = open(&other, format);
+        put(&mut v, "/ещё один", &bytes(3, 2_000_000)).unwrap();
+        v.close().unwrap();
+    }
 }
 
 /// Damaged volumes: nothing stops the program, nothing hangs, and what is told to be whole can be worked with. `SEEDS`: how many.
@@ -585,12 +980,7 @@ fn damaged_volumes() {
                 }
                 // Marked as not closed every other time: then it is looked at as a whole first.
                 if seed % 8 >= 4 {
-                    let (byte, mask) = match format {
-                        Format::ExFat(_) => (106, 2),
-                        Format::Fat16 => (37, 1),
-                        Format::Fat32 => (65, 1),
-                    };
-                    d[byte] |= mask;
+                    mark_open(&mut d, *format);
                 }
                 let ram = Ram::of(d);
                 let begun = std::time::Instant::now();

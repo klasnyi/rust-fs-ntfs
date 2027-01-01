@@ -116,12 +116,13 @@ fn fat(e: fs_fat32::Error) -> Error {
     match e {
         NotFound => Error::not_found(text),
         NotADirectory => Error::not_directory(text),
-        VolumeFull | RootDirectoryFull | DirectoryFull => Error::no_space(text),
+        VolumeFull => Error::no_space(text),
+        // There is room on the disk, but not in this folder.
+        RootDirectoryFull | DirectoryFull => Error::range(text),
         Exists => Error::exists(text),
         IsADirectory => Error::is_directory(text),
         NotEmpty => Error::not_empty(text),
         InvalidName(_) => Error::invalid(text),
-        FileTooLarge => Error::range(text),
         Device(_) => Error::io(text),
         _ => Error::refused(text),
     }
@@ -159,6 +160,13 @@ fn fat_time(t: FatTimestamp) -> i64 {
     t.to_unix()
         .map_or(0, |(s, ms)| local::to_utc(s) * SECOND + i64::from(ms) * 1_000_000)
 }
+/// FAT keeps the time of this Mac, as everybody does; the engine would take that of Greenwich.
+fn now() -> FatTimestamp {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    FatTimestamp::from_unix(local::from_utc(now.as_secs() as i64), now.subsec_millis())
+}
 fn exfat_time(t: &Timestamp) -> i64 {
     if let Some(ms) = t.unix_milliseconds() {
         return ms * 1_000_000;
@@ -166,7 +174,7 @@ fn exfat_time(t: &Timestamp) -> i64 {
     // Without the place on Earth it is the time of this Mac.
     let here = Timestamp {
         utc_offset_minutes: Some(0),
-        ..t.clone()
+        ..*t
     };
     here.unix_milliseconds().map_or(0, |ms| {
         (local::to_utc(ms.div_euclid(1000)) * 1000 + ms.rem_euclid(1000)) * 1_000_000
@@ -185,7 +193,11 @@ impl<R: Raw> Engine<R> {
     pub fn mount(disk: &Handle<R>, format: Format) -> Result<Self> {
         Ok(match format {
             Format::ExFat => Engine::ExFat(ExFat::mount(disk.clone()).map_err(exfat)?),
-            _ => Engine::Fat(Fat::mount(disk.clone()).map_err(fat)?),
+            _ => {
+                let mut v = Fat::mount(disk.clone()).map_err(fat)?;
+                v.set_clock(now);
+                Engine::Fat(v)
+            }
         })
     }
 
@@ -220,7 +232,7 @@ impl<R: Raw> Engine<R> {
             Engine::ExFat(v) => name.encode_utf16().map(|u| v.reader().upcase().map(u)).collect(),
             Engine::Fat(_) => name
                 .chars()
-                .flat_map(char::to_uppercase)
+                .flat_map(char::to_lowercase)
                 .collect::<String>()
                 .encode_utf16()
                 .collect(),
@@ -292,7 +304,7 @@ impl<R: Raw> Engine<R> {
                 let (created, modified) = (time(created).map_err(exfat)?, time(modified).map_err(exfat)?);
                 let times = SetTimes {
                     created,
-                    accessed: modified.clone(),
+                    accessed: modified,
                     modified,
                 };
                 v.set_times(path, times).map_err(exfat)
@@ -322,6 +334,16 @@ impl<R: Raw> Engine<R> {
             Engine::ExFat(v) => v.set_attributes(path, HIDDEN.into()).map_err(exfat),
             Engine::Fat(v) => change_entry(v, disk, shape, path, |e| e[11] |= HIDDEN),
         }
+    }
+
+    /// Clusters that no file may have, but for the root: the map and the table of letters of exFAT; the first one and how many.
+    pub fn system(&self, cluster: u64) -> Vec<(u64, u64)> {
+        let Engine::ExFat(v) = self else { return vec![] };
+        let all = v.reader().metadata();
+        let streams = all.bitmaps.iter().flatten().chain([&all.upcase]);
+        streams
+            .map(|s| (s.first_cluster.into(), s.length.div_ceil(cluster)))
+            .collect()
     }
 
     pub fn free(&self) -> u64 {

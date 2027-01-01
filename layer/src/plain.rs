@@ -9,7 +9,7 @@ use fs_ntfs::error::{Error, Kind};
 use gather::Gather;
 use sha2::{Digest, Sha256};
 use shape::{Format, Shape};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub mod engines;
@@ -21,9 +21,6 @@ type Result<T> = std::result::Result<T, Error>;
 /// Our journal is a file in the root as long as files are being changed. Swift does not show names that begin so.
 pub const LOG: &str = ".silidisk-files-journal";
 const LOG_SIZE: u64 = HEAD as u64 + (2 << 20);
-/// No more clusters are given back at once: that has to fit into the journal.
-const STEP: u64 = 50_000;
-
 pub struct Plain<R: Raw> {
     disk: Handle<R>,
     engine: Option<Engine<R>>,
@@ -42,8 +39,10 @@ pub struct Plain<R: Raw> {
 /// The numbers of paths, for all volumes: they have to stay after the Mac has slept and the volume was opened anew.
 #[derive(Default)]
 struct Names {
-    numbers: HashMap<(u64, String), u64>,
+    numbers: BTreeMap<(u64, String), u64>,
     paths: HashMap<u64, (u64, String)>,
+    /// No number is given twice: an old one leads nowhere, and not to another file.
+    last: u64,
 }
 static NAMES: Mutex<Option<Names>> = Mutex::new(None);
 
@@ -79,13 +78,22 @@ impl<R: Raw> Plain<R> {
         if let Some((at, _)) = shape.second_mark() {
             g.read_disk(at, &mut second)?;
         }
-        let open =
-            boot[shape.mark().0] & shape.mark().1 != 0 || shape.second_mark().is_some_and(|m| second[0] & m.1 == 0);
+        let (byte, mask) = shape.mark();
+        let marks = (
+            boot[byte] & mask != 0,
+            shape.second_mark().map(|m| second[0] & m.1 == 0),
+        );
+        let open = marks.0 || marks.1 == Some(true);
+        let failed = shape.has_failed(&boot) || shape.second_mark().is_some_and(|m| second[0] & m.1 >> 1 == 0);
+        if open && writable {
+            mend_root(&mut g, &shape)?;
+        }
         let log = find_log(&mut g, &shape).unwrap_or_default();
         if open && writable && !log.is_empty() {
             finish(&mut g, &log)?;
         }
-        g.marked = open;
+        g.marked = marks.0 && marks.1 != Some(false);
+        g.half_marked = open && !g.marked;
         let disk = Handle(Arc::new(Mutex::new(g)));
         let mut p = Plain {
             disk,
@@ -99,7 +107,7 @@ impl<R: Raw> Plain<R> {
         };
         p.start()?;
         let mut why = None;
-        if p.shape.has_failed(&boot) || !p.keeps_own() {
+        if failed || !p.keeps_own() {
             why = Some(OnlyRead::Damaged);
         } else if open && !p.is_whole() {
             why = Some(OnlyRead::NotClosed);
@@ -156,46 +164,58 @@ impl<R: Raw> Plain<R> {
 
     /// Whether every file has all its clusters and none of them belongs to two. Clusters nobody has are no harm.
     fn is_whole(&mut self) -> bool {
-        let (mut folders, mut taken) = (vec![String::new()], HashSet::new());
-        let mut look = || -> Result<bool> {
+        let mut folders = vec![String::new()];
+        // A bit for every cluster: on a large disk there are hundreds of millions of them.
+        let mut taken = vec![0u64; (self.shape.count as usize + 2).div_ceil(64)];
+        let mut take = |disk: &Handle<R>, shape: &Shape, places: Vec<(u64, u64)>| -> Option<u64> {
+            let mut count = 0;
+            for (from, to) in places {
+                let first = shape.cluster_at(from)?;
+                for n in first..first + (to - from) / shape.cluster {
+                    let (word, bit) = ((n / 64) as usize, 1 << (n % 64));
+                    if !disk.get().is_used(n) || taken[word] & bit != 0 {
+                        return None;
+                    }
+                    taken[word] |= bit;
+                    count += 1;
+                }
+            }
+            Some(count)
+        };
+        let mut look = || -> Result<Option<()>> {
+            let (disk, shape) = (self.disk.clone(), self.shape.clone());
+            let engine = self
+                .engine
+                .as_ref()
+                .ok_or_else(|| Error::io("the engine has stopped"))?;
+            let root = (shape.root, None);
+            let system = engine.system(shape.cluster).into_iter().map(|s| (s.0, Some(s.1)));
+            for (first, row) in system.chain([root]).filter(|s| s.0 != 0) {
+                let places = shape.chain(&mut disk.get(), first, row)?;
+                if take(&disk, &shape, places).is_none() {
+                    return Ok(None);
+                }
+            }
             while let Some(folder) = folders.pop() {
-                for e in self.engine.as_ref().map_or(Ok(vec![]), |v| v.list(&folder))? {
-                    let need = e.size.div_ceil(self.shape.cluster);
+                for e in engine.list(&folder)? {
+                    let need = if e.is_folder { e.valid } else { e.size }.div_ceil(shape.cluster);
                     if e.first == 0 && need == 0 {
                         continue;
                     }
-                    let row = (e.in_a_row && !e.is_folder).then_some(need);
-                    let row = if e.in_a_row && e.is_folder {
-                        return_row(&e, &self.shape)
-                    } else {
-                        row
+                    let places = shape.chain(&mut disk.get(), e.first, e.in_a_row.then_some(need))?;
+                    let Some(count) = take(&disk, &shape, places) else {
+                        return Ok(None);
                     };
-                    let chain = self.shape.chain(&mut self.disk.get(), e.first, row)?;
-                    let mut count = 0;
-                    for (from, to) in chain {
-                        let mut at = from;
-                        while at < to {
-                            let n = self
-                                .shape
-                                .cluster_at(at)
-                                .ok_or_else(|| Error::io("past the last cluster"))?;
-                            if !self.disk.get().is_used(n) || !taken.insert(n) {
-                                return Ok(false);
-                            }
-                            (at, count) = (at + self.shape.cluster, count + 1);
-                        }
-                    }
-                    if !e.is_folder && count != need {
-                        return Ok(false);
-                    }
                     if e.is_folder {
                         folders.push(join(&folder, &e.name));
+                    } else if count != need {
+                        return Ok(None);
                     }
                 }
             }
-            Ok(true)
+            Ok(Some(()))
         };
-        look().unwrap_or(false)
+        matches!(look(), Ok(Some(())))
     }
 
     fn volume(&self) -> u64 {
@@ -208,11 +228,11 @@ impl<R: Raw> Plain<R> {
         }
         let key = (self.volume(), path.to_string());
         names(|n| {
-            let next = n.numbers.len() as u64 + n.paths.len() as u64 + 1;
             if let Some(&old) = n.numbers.get(&key) {
                 return old;
             }
-            let new = (next..).find(|i| !n.paths.contains_key(i)).expect("numbers do not end");
+            n.last += 1;
+            let new = n.last;
             n.numbers.insert(key.clone(), new);
             n.paths.insert(new, key);
             new
@@ -231,14 +251,11 @@ impl<R: Raw> Plain<R> {
     /// The path leads elsewhere now, with everything inside; `to` is `None` if it is gone.
     fn has_moved(&self, from: &str, to: Option<&str>) {
         let volume = self.volume();
-        let inside = format!("{from}/");
         names(|n| {
-            let old: Vec<(u64, String)> = n
-                .numbers
-                .keys()
-                .filter(|k| k.0 == volume && (k.1 == from || k.1.starts_with(&inside)))
-                .cloned()
-                .collect();
+            // Everything inside lies together: «0» follows «/».
+            let inside = (volume, format!("{from}/"))..(volume, format!("{from}0"));
+            let mut old: Vec<(u64, String)> = n.numbers.range(inside).map(|(k, _)| k.clone()).collect();
+            old.extend(Some((volume, from.to_string())).filter(|k| n.numbers.contains_key(k)));
             for key in old {
                 let id = n.numbers.remove(&key).expect("just listed");
                 n.paths.remove(&id);
@@ -296,6 +313,13 @@ impl<R: Raw> Plain<R> {
     fn begin(&mut self) -> Result<()> {
         if self.has_log || !self.writable {
             return Ok(());
+        }
+        if self.free()? < LOG_SIZE + 2 * self.shape.cluster {
+            return Ok(());
+        }
+        // One of another length is from another version of the app.
+        if self.has_name("", LOG)? {
+            self.act(|v, _, _| v.remove(LOG, false))?;
         }
         let made = self.act(|v, disk, shape| {
             v.create(LOG, false)?;
@@ -457,19 +481,45 @@ impl<R: Raw> Plain<R> {
 
     fn remove_path(&mut self, path: &str) -> Result<()> {
         let e = self.entry(path)?;
-        let mut left = if e.is_folder {
-            0
-        } else {
-            e.size.div_ceil(self.shape.cluster)
-        };
-        while left > STEP {
-            left -= STEP;
-            let size = left * self.shape.cluster;
+        for size in self.parts(&e)? {
             self.act(|v, _, _| v.set_size(path, size))?;
         }
         self.act(|v, _, _| v.remove(path, e.is_folder))?;
         self.has_moved(path, None);
         self.know(path, false)
+    }
+
+    /// The lengths a file goes through before it is deleted: what is given back at once has to fit into the journal.
+    fn parts(&mut self, e: &Entry) -> Result<Vec<u64>> {
+        let shape = self.shape.clone();
+        let need = e.size.div_ceil(shape.cluster);
+        if e.is_folder || need == 0 {
+            return Ok(vec![]);
+        }
+        let mut g = self.disk.get();
+        let room = g.journal.as_ref().map_or(512, |j| j.room() as u64) / 4;
+        let in_sector = g.sector() as u64 / shape.width();
+        let (mut all, mut left, mut used) = (vec![], need, 0);
+        for (from, to) in shape
+            .chain(&mut g, e.first, e.in_a_row.then_some(need))?
+            .into_iter()
+            .rev()
+        {
+            let mut n = (to - from) / shape.cluster;
+            while n > 0 {
+                // So many sectors of the table, with its copy.
+                let fits = (room.saturating_sub(used) / shape.fats).saturating_sub(1) * in_sector;
+                if fits == 0 {
+                    all.push(left * shape.cluster);
+                    used = 0;
+                    continue;
+                }
+                let part = n.min(fits);
+                (n, left) = (n - part, left.saturating_sub(part));
+                used += (part.div_ceil(in_sector) + 1) * shape.fats;
+            }
+        }
+        Ok(all)
     }
 
     /// With `replace` a file or an empty folder in the way goes, but only after the new one is in its place.
@@ -503,10 +553,11 @@ impl<R: Raw> Plain<R> {
         self.has_moved(&from, Some(&to));
         self.know(&from, false)?;
         self.know(&to, true)?;
-        match old {
-            Some(aside) => self.remove_path(&aside),
-            None => Ok(()),
+        if let Some(aside) = old {
+            // The new one is in its place, and that was asked for. What could not be deleted goes with the folder it lies in.
+            let _ = self.remove_path(&aside);
         }
+        Ok(())
     }
 }
 
@@ -518,11 +569,6 @@ fn check_name(name: &str) -> Result<()> {
     whole
         .then_some(())
         .ok_or_else(|| Error::invalid("such a name is not possible here"))
-}
-
-/// A folder of exFAT in a row: its length is that of its clusters.
-fn return_row(e: &Entry, shape: &Shape) -> Option<u64> {
-    Some(e.valid.div_ceil(shape.cluster))
 }
 
 /// Where our journal lies, offsets and lengths; nothing if there is none. The root may be half written, so it is searched byte by byte.
@@ -565,6 +611,67 @@ fn find_log<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<Vec<(u64, u64)>>
         left -= n;
     }
     Ok(log.into_iter().filter(|p| p.1 > 0).collect())
+}
+
+/// Our journal is made and deleted without a journal. Its name takes four places in the root, and if they lie in two sectors, the power
+/// may have gone off between them; then the engine does not read the root at all. Such a half of ours is taken away. If anything else
+/// is wrong there, nothing is touched.
+fn mend_root<R: Raw>(g: &mut Gather<R>, shape: &Shape) -> Result<()> {
+    if shape.format != Format::ExFat {
+        return Ok(());
+    }
+    let name: Vec<u16> = LOG.encode_utf16().collect();
+    let hash = fs_exfat::primitives::name_hash(&name, |u| if (97..123).contains(&u) { u - 32 } else { u });
+    let piece = |i: usize| -> Vec<u8> {
+        let units = (0..15).map(|k| name.get(i * 15 + k).copied().unwrap_or(0));
+        units.flat_map(u16::to_le_bytes).collect()
+    };
+    let count = name.len().div_ceil(15) + 1;
+    let is_ours = |e: &[u8]| match e[0] {
+        // No other program makes a file that is hidden and nothing else.
+        0x85 => usize::from(e[1]) == count && e[4..6] == [2, 0],
+        0xC0 => usize::from(e[3]) == name.len() && e[4..6] == hash.to_le_bytes(),
+        _ => (0..count - 1).any(|i| e[2..32] == piece(i)),
+    };
+    let mut entries = vec![];
+    for (from, to) in shape.chain(g, shape.root, None)? {
+        let mut b = vec![0; (to - from) as usize];
+        g.read_disk(from, &mut b)?;
+        entries.extend(
+            b.chunks_exact(32)
+                .enumerate()
+                .map(|(i, e)| (from + i as u64 * 32, e.to_vec())),
+        );
+    }
+    let (mut i, mut halves) = (0, vec![]);
+    while i < entries.len() && entries[i].1[0] != 0 {
+        let e = &entries[i].1;
+        let set = entries.get(i..i + 1 + usize::from(e[1]));
+        let is_whole = e[0] == 0x85
+            && set.is_some_and(|set| {
+                let bytes: Vec<u8> = set.iter().flat_map(|e| e.1.clone()).collect();
+                set[1..].iter().all(|e| e.1[0] & 0xC0 == 0xC0)
+                    && fs_exfat::primitives::entry_set_checksum(&bytes).to_le_bytes() == bytes[2..4]
+            });
+        match e[0] {
+            0x85 if is_whole => i += usize::from(e[1]),
+            0x85 | 0xC0 | 0xC1 if is_ours(e) => halves.push(i),
+            0x85 | 0xC0 | 0xC1 => return Ok(()),
+            _ => {}
+        }
+        i += 1;
+    }
+    for i in halves {
+        let (at, e) = &entries[i];
+        let sector = g.sector() as u64;
+        let mut b = vec![0; sector as usize];
+        g.read_disk(at / sector * sector, &mut b)?;
+        b[(at % sector) as usize] = e[0] & 0x7F;
+        g.raw.write(at / sector * sector, &b)?;
+        g.forget();
+    }
+    g.raw.barrier()?;
+    Ok(())
 }
 
 /// What the journal tells is made once more.
