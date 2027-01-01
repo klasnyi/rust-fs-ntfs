@@ -41,6 +41,7 @@ pub unsafe extern "C" fn disks_unlock(
     match why {
         Some(Why::Plain) => libc::EFTYPE,
         Some(Why::Secret) => libc::EAUTH,
+        Some(Why::OnlyKey) => libc::ENEEDAUTH,
         Some(Why::Unfinished) => libc::EBUSY,
         Some(Why::Unknown) => libc::ENOTSUP,
         Some(Why::Damaged) => libc::EILSEQ,

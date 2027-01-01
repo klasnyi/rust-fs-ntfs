@@ -380,6 +380,29 @@ fn the_secret_opens_it_and_nothing_else_does() {
     }
 }
 
+/// The disk a laptop with Windows comes with: whoever types the password of Windows is told that there is none here.
+#[test]
+fn a_disk_with_a_recovery_key_only_says_so() {
+    let (mut data, places) = start(0x8004);
+    for p in &places[..3] {
+        let b = &mut data[*p as usize..][..64 << 10];
+        assert_eq!(b[218..220], 0x2000u16.to_le_bytes());
+        b[218..220].copy_from_slice(&0x0500u16.to_le_bytes());
+        sum(b);
+    }
+    assert!(unlock(&data, RECOVERY).is_ok());
+    for s in ["", SECRET, "12345678"] {
+        assert_eq!(unlock(&data, s).err(), Some(Why::OnlyKey), "{s}");
+    }
+    for s in [
+        &RECOVERY[..54],
+        &RECOVERY.replace("000011", "000012"),
+        &RECOVERY.replace("000011", "000121"),
+    ] {
+        assert_eq!(unlock(&data, s).err(), Some(Why::Secret), "a slip in the key: {s}");
+    }
+}
+
 /// A flash drive Windows has locked so that an older one sees a sound FAT32 with a program on it.
 #[test]
 fn a_disk_that_looks_like_another_one_is_opened() {

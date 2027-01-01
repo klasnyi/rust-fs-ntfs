@@ -12,9 +12,9 @@ int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
 
 /// The key of a partition locked with BitLocker, by its password or the 48 digits of its recovery key; nothing is written, and the secret
-/// is not kept. It takes a quarter of a second. EFTYPE: it is not locked with BitLocker. EAUTH: the secret is wrong. EBUSY: Windows has not finished locking or
-/// unlocking it. ENOTSUP: it is locked in a way of Windows 7 and earlier, or in an unknown one. EILSEQ: what BitLocker keeps on it is damaged.
-/// `at` is as for `disks_format_ntfs`.
+/// is not kept. It takes a quarter of a second. EFTYPE: it is not locked with BitLocker. EAUTH: the secret is wrong. ENEEDAUTH: there is no
+/// password on it, only a recovery key. EBUSY: Windows has not finished locking or unlocking it. ENOTSUP: it is locked in a way of Windows 7
+/// and earlier, or in an unknown one. EILSEQ: what BitLocker keeps on it is damaged. `at` is as for `disks_format_ntfs`.
 int disks_unlock(int fd, uint64_t at, uint64_t size, uint32_t sector, const char *secret, void **lock, char *message, size_t room);
 
 /// Whole sectors of the volume behind the lock, whatever its format is. Any thread may ask, several at a time.

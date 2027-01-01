@@ -15,6 +15,8 @@ pub enum Why {
     Plain,
     /// Neither the password nor the recovery key is right, or the disk has no such way in.
     Secret,
+    /// There is no password on it, only a recovery key, and that is not what was typed.
+    OnlyKey,
     /// Windows has not finished with locking or unlocking it.
     Unfinished,
     /// The way of Windows Vista and 7, or one nobody has seen.
@@ -255,7 +257,18 @@ impl Lock {
             let key = parts.iter().find(|p| p.1 == 1 && p.2.len() == 36)?.2;
             unseal(&key[4..], parts.iter().find(|p| p.1 == 5)?.2)
         };
-        let main = open().or_else(opened).ok_or(Why::Secret)?;
+        let has = |kind| {
+            all.iter()
+                .any(|(what, _, b)| *what == 2 && b.len() > 28 && number::<2>(b, 26) == kind)
+        };
+        // So many digits are the key with a slip in it.
+        let digits = secret.chars().filter(char::is_ascii_digit).count();
+        let why = if has(0x0800) && !has(0x2000) && digits < 40 {
+            Why::OnlyKey
+        } else {
+            Why::Secret
+        };
+        let main = open().or_else(opened).ok_or(why)?;
         let sealed = all
             .iter()
             .find(|(what, kind, _)| (*what, *kind) == (3, 5))
