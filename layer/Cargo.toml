@@ -13,6 +13,8 @@ crate-type = ["staticlib", "rlib"]
 rust-fs-ntfs = { path = ".." }
 # Already in the tree: the engine uses it.
 sha2 = "0.10"
+# Disks locked with BitLocker.
+aes = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

@@ -4,6 +4,7 @@ use super::{err, FileExt, Image, Res, SECTOR};
 use fs_ntfs::block_io::BlockIo;
 use fs_ntfs::fsck::{self, CheckFinding as F};
 use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::lock::Lock;
 use ntfs_layer::volume::{Volume, ROOT};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -15,12 +16,13 @@ struct Cut<'a> {
     offset: u64,
     size: u64,
     sector: u64,
+    lock: Option<&'a Lock>,
     kept: &'a HashMap<u64, Vec<u8>>,
     last: HashMap<u64, Vec<u8>>,
 }
 
-impl BlockIo for Cut<'_> {
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
+impl Cut<'_> {
+    fn take(&self, offset: u64, buf: &mut [u8]) -> Res<()> {
         self.file
             .read_exact_at(buf, self.offset + offset)
             .map_err(err("read"))?;
@@ -34,6 +36,26 @@ impl BlockIo for Cut<'_> {
             }
             at += SECTOR;
         }
+        Ok(())
+    }
+    fn send(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
+        for (i, s) in buf.chunks(SECTOR as usize).enumerate() {
+            self.last.insert(offset + i as u64 * SECTOR, s.to_vec());
+        }
+        Ok(())
+    }
+}
+
+impl BlockIo for Cut<'_> {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
+        let Some(lock) = self.lock else {
+            return self.take(offset, buf);
+        };
+        // The engine asks for any bytes, the lock knows whole sectors.
+        let (from, end) = (offset / self.sector * self.sector, offset + buf.len() as u64);
+        let mut all = vec![0; (end.next_multiple_of(self.sector) - from) as usize];
+        lock.read(from, &mut all, |at, b| self.take(at, b))?;
+        buf.copy_from_slice(&all[(offset - from) as usize..(end - from) as usize]);
         Ok(())
     }
     fn write_all_at(&mut self, _: u64, _: &[u8]) -> Res<()> {
@@ -52,10 +74,10 @@ impl Raw for Again<'_> {
         self.0.read_exact_at(offset, buf)
     }
     fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
-        for (i, s) in buf.chunks(SECTOR as usize).enumerate() {
-            self.0.last.insert(offset + i as u64 * SECTOR, s.to_vec());
+        match self.0.lock {
+            Some(l) => l.write(offset, buf, |at, b| self.0.send(at, b)),
+            None => self.0.send(offset, buf),
         }
-        Ok(())
     }
     fn barrier(&mut self) -> Res<()> {
         Ok(())
@@ -244,6 +266,7 @@ pub fn states(
         offset,
         size,
         sector: raw.sector,
+        lock: raw.lock,
         kept: &empty,
         last: HashMap::new(),
     };
@@ -292,6 +315,7 @@ pub fn states(
             offset,
             size,
             sector: raw.sector,
+            lock: raw.lock,
             kept: &kept,
             last,
         };

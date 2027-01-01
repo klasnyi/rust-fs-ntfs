@@ -74,6 +74,38 @@ jobs:
         with:
           name: engine
       - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }} ${{ matrix.sector }}
+  # The same on a disk that Windows has locked with BitLocker.
+  locked:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: ops, cluster: 4096, sector: 512, lock: XtsAes128 }
+          - { scenario: ops, cluster: 65536, sector: 512, lock: Aes256 }
+          - { scenario: ops, cluster: 4096, sector: 4096, lock: XtsAes128 }
+          - { scenario: ops, cluster: 4096, sector: 4096, lock: Aes128 }
+          - { scenario: format, cluster: 4096, sector: 512, lock: XtsAes256 whole }
+          - { scenario: extras, cluster: 4096, sector: 512, lock: Aes128 }
+          - { scenario: photos, cluster: 4096, sector: 512, lock: XtsAes128 }
+          - { scenario: pieces, cluster: 4096, sector: 512, lock: XtsAes256 }
+          - { scenario: cutpieces, cluster: 4, sector: 512, lock: XtsAes128 }
+          - { scenario: cut, cluster: 1, sector: 512, lock: XtsAes128 }
+          - { scenario: cut, cluster: 10, sector: 512, lock: Aes128 }
+          - { scenario: cut, cluster: 100, sector: 512, lock: XtsAes256 whole }
+          - { scenario: cut, cluster: 10, sector: 4096, lock: XtsAes128 }
+          - { scenario: cut512, cluster: 10, sector: 512, lock: XtsAes128 }
+          - { scenario: cut512, cluster: 1, sector: 512, lock: Aes128 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: judge
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+      - run: python judge/judge.py stand.exe ${{ matrix.scenario }} ${{ matrix.cluster }} ${{ matrix.sector }} "${{ matrix.lock }}"
   resize:
     needs: build
     runs-on: windows-latest

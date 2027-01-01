@@ -9,6 +9,7 @@ pub mod format;
 mod holes;
 mod index;
 pub mod journal;
+pub mod lock;
 pub mod look;
 pub mod names;
 mod open;

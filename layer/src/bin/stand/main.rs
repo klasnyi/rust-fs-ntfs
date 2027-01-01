@@ -19,11 +19,14 @@
 //! does not remove or rename are damaged, what is broken. Then it opens the disk as the program on a
 //! Mac would, with our journal, and wants a whole disk that takes files again. Of a file that it changes in place, the
 //! part before the first change must survive.
+//! A partition locked with BitLocker is opened with the password or the recovery key in `STAND_SECRET`; the log and the power cut
+//! are under the lock, with what really goes to the disk.
 
 mod states;
 
 use fs_ntfs::write::FileTimes;
 use ntfs_layer::disk::{Disk, Raw};
+use ntfs_layer::lock::Lock;
 use ntfs_layer::resize::Resized;
 use ntfs_layer::volume::{Volume, ROOT};
 use std::collections::HashMap;
@@ -67,6 +70,7 @@ struct Image {
     /// As the volume there says.
     sector: u64,
     sync: String,
+    lock: Option<&'static Lock>,
     log: Option<BufWriter<File>>,
     device: bool,
     writes: u64,
@@ -98,12 +102,21 @@ impl Image {
             Some(size) => size,
             None => (file.metadata().map_err(err(path))?.len() - offset) / sector * sector,
         };
+        let lock = match std::env::var("STAND_SECRET") {
+            Ok(secret) => {
+                let raw = |at, b: &mut [u8]| file.read_exact_at(b, offset + at).map_err(err("read"));
+                let lock = Lock::open(size, sector as u32, &secret, raw).map_err(|e| format!("locked: {e:?}"))?;
+                Some(&*Box::leak(Box::new(lock)))
+            }
+            Err(_) => None,
+        };
         Ok((
             Image {
                 file,
                 offset,
                 sector,
                 sync: "none".into(),
+                lock,
                 log: None,
                 device: device.is_some(),
                 writes: 0,
@@ -129,11 +142,11 @@ impl Image {
     }
 }
 
-impl Raw for Image {
-    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
+impl Image {
+    fn take(&self, offset: u64, buf: &mut [u8]) -> Res<()> {
         self.file.read_exact_at(buf, self.offset + offset).map_err(err("read"))
     }
-    fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
+    fn send(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
         if offset % self.sector != 0 || buf.len() as u64 % self.sector != 0 {
             return Err(format!("{} bytes at {offset} are not whole sectors", buf.len()));
         }
@@ -150,6 +163,21 @@ impl Raw for Image {
         self.writes += 1;
         self.bytes += buf.len() as u64;
         self.file.write_all_at(buf, self.offset + offset).map_err(err("write"))
+    }
+}
+
+impl Raw for Image {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Res<()> {
+        match self.lock {
+            Some(l) => l.read(offset, buf, |at, b| self.take(at, b)),
+            None => self.take(offset, buf),
+        }
+    }
+    fn write(&mut self, offset: u64, buf: &[u8]) -> Res<()> {
+        match self.lock {
+            Some(l) => l.write(offset, buf, |at, b| self.send(at, b)),
+            None => self.send(offset, buf),
+        }
     }
     fn barrier(&mut self) -> Res<()> {
         self.note(b'|', 0, &[])?;

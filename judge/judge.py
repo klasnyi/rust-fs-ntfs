@@ -3,7 +3,9 @@
 Windows makes the disk and puts files on it, the engine changes it, then two judges that
 are not us look at the result: chkdsk, and every file's SHA-256 read by Windows' own driver.
 
-Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go] [sector size]
+Elevated Windows only:  python judge.py <stand.exe> <scenario> [cluster size; for cut: operations in one go] [sector size] [lock]
+With a lock, XtsAes128 or another way of Enable-BitLocker, and `whole` after it for all of the disk and not only what is in use,
+Windows locks the disk before the engine works with it, and unlocks it afterwards.
 Exit 0: everything was written and nothing is damaged. 1: the engine refused to write
 something. 2: damage. 3: the judge itself failed. The last line says which.
 """
@@ -12,6 +14,7 @@ import hashlib, os, random, re, shutil, struct, subprocess as sp, sys
 W = os.path.join(os.environ.get('RUNNER_TEMP', 'C:\\'), 'judge')
 IMG, SRC = os.path.join(W, 'disk.vhd'), os.path.join(W, 'src')
 SECTOR = 512
+LOCK, PASSWORD = '', 'only-for-this-disk-й1'  # the disk is thrown away right here
 R = random.Random(20261224)
 
 
@@ -31,7 +34,35 @@ def attach(access):
           "foreach ($i in 1..40) { $l = ($d | Get-Partition | Get-Volume).DriveLetter; if ($l) { $l; break }; Start-Sleep -m 250 }")
     r = run('powershell', '-NoProfile', '-Command', ps)
     assert r.stdout.strip(), 'Windows did not open the volume: ' + r.stdout + r.stderr
-    return r.stdout.strip()[0] + ':'
+    v = r.stdout.strip()[0] + ':'
+    if 'STAND_SECRET' in os.environ:
+        r = power(f"(Unlock-BitLocker -MountPoint {v} -Password $p).LockStatus")
+        assert r.stdout.strip() == 'Unlocked', 'Windows did not unlock it: ' + r.stdout + r.stderr
+    return v
+
+
+def power(what):
+    os.environ['PASSWORD'] = PASSWORD
+    return run('powershell', '-NoProfile', '-Command', "$ErrorActionPreference = 'Stop'; $p = ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force; " + what)
+
+
+def lock():
+    """Windows locks the disk with a password."""
+    v, (how, *whole) = attach('ReadWrite'), LOCK.split()
+    r = power(f"Start-Service BDESVC; $null = Enable-BitLocker -MountPoint {v} -EncryptionMethod {how} -UsedSpaceOnly:${not whole} -SkipHardwareTest -PasswordProtector -Password $p -WarningAction SilentlyContinue;"
+              f"foreach ($i in 1..600) {{ if ((Get-BitLockerVolume {v}).VolumeStatus -eq 'FullyEncrypted') {{ break }}; Start-Sleep 1 }}; $b = Get-BitLockerVolume {v}; \"$($b.VolumeStatus) $($b.EncryptionMethod)\"")
+    print('the lock:', r.stdout.strip(), r.stderr.strip()[:300]); assert r.stdout.strip() == f'FullyEncrypted {how}', 'not locked'
+    detach()
+    os.environ['STAND_SECRET'] = PASSWORD
+
+
+def own(off):
+    """What BitLocker keeps for itself: its boot sector and the copies of its records, where the keys are."""
+    with open(IMG, 'rb') as f:
+        f.seek(off); b = [f.read(8192)]
+        assert b[0][3:11] == b'-FVE-FS-', 'the disk is not locked'
+        for at in struct.unpack('<3Q', b[0][176:200]): f.seek(off + at); b.append(f.read(65536))
+    return b
 
 
 def detach():
@@ -96,6 +127,7 @@ def new_disk(cluster, mb, count=60, largest=200_000, short=False, stand=None):
         off = base + struct.unpack('<I', mbr[454:458])[0] * SECTOR
         f.seek(off); boot = f.read(16)
     assert boot[3:7] == b'NTFS' and struct.unpack('<H', boot[11:13])[0] == SECTOR, f'not the disk we asked for: {boot}'
+    if LOCK: lock()
     return off
 
 
@@ -150,8 +182,10 @@ class Work:
     def run(self, stand, *more):
         p = os.path.join(W, 'script.txt')
         open(p, 'w', encoding='utf-8').write('\n'.join(self.lines))
+        was = own(self.off) if LOCK else None
         r = run(stand, 'run', IMG, str(self.off), p, '--sync', 'none', *more)
         assert r.returncode in (0, 1), r.stderr
+        if LOCK and own(self.off) != was: print('VERDICT: DAMAGE, what BitLocker keeps for itself was written'); sys.exit(2)
         refused = r.stderr.splitlines()
         # A copy that was refused in the middle leaves a part of the file; Finder removes it.
         # A folder that was refused takes everything in it along.
@@ -515,7 +549,9 @@ def s_cutpieces(w):
 def healed(stand, state, off, old, kept):
     """The disk comes back to a Mac first: our journal finishes the work, and chkdsk has nothing to repair."""
     shutil.copy(state, IMG)
+    was = own(off) if LOCK else None
     r = run(stand, 'open', IMG, str(off))
+    if LOCK and own(off) != was: print(os.path.basename(state), 'what BitLocker keeps for itself was written'); return False
     v = attach('ReadOnly')
     c, now = run('chkdsk', v), tree(v + '\\')
     whole = all(open(os.path.join(v + '\\', k), 'rb').read(len(b)) == b for k, b in kept.items() if k in now) and set(kept) <= set(now)
@@ -611,9 +647,9 @@ def cut(stand, name, every):
 MB = {'photos': 520, 'pieces': 100, 'large': 3000, 'many': 300, 'folder': 200}
 
 
-def main(stand, name, cluster='4096', sector='512'):
-    global IMG, SECTOR
-    stand, SECTOR = os.path.abspath(stand), int(sector)
+def main(stand, name, cluster='4096', sector='512', lock=''):
+    global IMG, SECTOR, LOCK
+    stand, SECTOR, LOCK = os.path.abspath(stand), int(sector), lock
     if SECTOR != 512: IMG += 'x'
     if name.startswith('cut'):
         return cut(stand, name, cluster)
