@@ -11,12 +11,24 @@ int disks_format_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, const
 /// Another name for the NTFS volume on the open partition, its files stay.
 int disks_label_ntfs(int fd, uint64_t size, uint32_t sector, const char *label, char *message, size_t room);
 
+/// The key of a partition locked with BitLocker, by its password or the 48 digits of its recovery key; nothing is written, and the secret
+/// is not kept. It takes a quarter of a second. EFTYPE: it is not locked with BitLocker. EAUTH: the secret is wrong. EBUSY: Windows has not finished locking or
+/// unlocking it. ENOTSUP: it is locked in a way of Windows 7 and earlier, or in an unknown one. EILSEQ: what BitLocker keeps on it is damaged.
+/// `at` is as for `disks_format_ntfs`.
+int disks_unlock(int fd, uint64_t at, uint64_t size, uint32_t sector, const char *secret, void **lock, char *message, size_t room);
+
+/// Whole sectors of the volume behind the lock, whatever its format is. Any thread may ask, several at a time.
+int disks_read_locked(const void *lock, int fd, uint64_t at, uint64_t offset, void *to, size_t count, char *message, size_t room);
+
+/// The key is forgotten. A volume opened with it stays open.
+void disks_forget_lock(void *lock);
+
 /// Opens an NTFS partition past macOS; without `writable` nothing is written. A disk that must not be written to is opened for reading
 /// all the same, and `only_read` says why: 1 Windows or this app has not closed it, 2 Windows sleeps and will come back to it,
 /// 3 it is damaged, or what would tell of that cannot be read, 4 its blocks are smaller than its sectors; otherwise it is 0.
 /// Opened only for reading, `only_read` says why some files may not be seen: 1, 2 or 3.
-/// `at` is as for `disks_format_ntfs`. `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
-int disks_open_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, bool writable, void **volume, int *only_read, char *message, size_t room);
+/// `at` is as for `disks_format_ntfs`, `lock` is null or from `disks_unlock` for this very partition. `fd` has to stay open until `disks_close_ntfs`. All that follow are called one at a time, and not from inside of `each`.
+int disks_open_ntfs(int fd, uint64_t at, uint64_t size, uint32_t sector, bool writable, const void *lock, void **volume, int *only_read, char *message, size_t room);
 
 /// Everything is on the disk, and the disk is marked as closed until something is changed again: it may be taken out now.
 int disks_rest_ntfs(void *volume, char *message, size_t room);

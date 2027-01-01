@@ -249,6 +249,27 @@ impl<R: Raw> Disk<R> {
         takes
     }
 
+    /// Whether the places that are never written are still in use, as they were when the volume was opened.
+    pub fn keeps_own(&self) -> bool {
+        let (sector, cluster) = (self.sector as u64, self.map.cluster);
+        let mut own = self
+            .raw
+            .own()
+            .iter()
+            .flat_map(|(a, b)| a / cluster..b.div_ceil(cluster));
+        own.all(|c| {
+            let mut byte = c / 8;
+            let part = self.map.clusters.iter().find(|(from, to)| {
+                let here = byte < to - from;
+                byte -= if here { 0 } else { to - from };
+                here
+            });
+            let at = part.map_or(0, |p| p.0) + byte;
+            let changed = self.waiting.get(&(at / sector * sector));
+            changed.is_none_or(|w| w.data[(at % sector) as usize] >> (c % 8) & 1 == 1)
+        })
+    }
+
     /// Whether the operation that is going on has changed a sector for which this is true.
     pub fn has_changed(&self, what: impl Fn(&[u8]) -> bool) -> bool {
         let changed = self.before.iter().flat_map(HashMap::keys);

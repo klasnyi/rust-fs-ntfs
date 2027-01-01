@@ -23,6 +23,8 @@ const WORDS: &[u8] = b"nobody may read this on a locked disk. ";
 struct Ram {
     all: Arc<Mutex<(Vec<u8>, usize)>>,
     lock: Option<Arc<Lock>>,
+    /// Does not tell what must not be written.
+    blind: bool,
 }
 
 impl Ram {
@@ -30,6 +32,7 @@ impl Ram {
         Ram {
             all: Arc::new(Mutex::new((data, usize::MAX))),
             lock,
+            blind: false,
         }
     }
     fn data(&self) -> Vec<u8> {
@@ -68,7 +71,7 @@ impl Raw for Ram {
         Ok(())
     }
     fn own(&self) -> &[(u64, u64)] {
-        self.lock.as_ref().map_or(&[], |l| &l.own)
+        self.lock.as_ref().filter(|_| !self.blind).map_or(&[], |l| &l.own)
     }
 }
 
@@ -312,19 +315,39 @@ fn what_bitlocker_keeps_is_never_written() {
     assert!(b == bytes && r.data()[..8192] == before[..8192]);
 }
 
-/// A cleaner has removed the files of BitLocker: its places are free for the next file.
+/// Without the files of BitLocker its places are free for the next file, and nobody could unlock the disk any more.
 #[test]
-fn a_disk_where_its_places_are_marked_free_is_not_written_to() {
+fn the_files_of_bitlocker_stay() {
     let (before, _) = start(0x8004);
     for i in 0..4 {
-        let r = locked(&before);
+        let (r, name) = (locked(&before), format!("FVE2.{i}"));
         let mut v = open(&r).unwrap();
         let hidden = v.find(ROOT, "System Volume Information").unwrap();
-        v.remove(hidden, &format!("FVE2.{i}")).unwrap();
+        let (id, other) = (v.find(hidden, &name).unwrap(), v.create(ROOT, "другой", false).unwrap());
+        assert!(v.remove(hidden, &name).is_err(), "removed");
+        assert!(v.set_size(id, 0).is_err() && v.set_size(id, 4096).is_err(), "cut");
+        assert!(v.rename(ROOT, "другой", hidden, &name, true).is_err(), "replaced");
+        assert!(v.find(hidden, &name).unwrap() == id && v.find(ROOT, "другой").unwrap() == other);
+        // Everything else goes on.
+        v.remove(ROOT, "другой").unwrap();
+        v.create(ROOT, "после", false).unwrap();
+        v.close().unwrap();
+        let report = fsck::check_io(&mut disk(&r)).unwrap();
+        assert!(!report.dirty && report.findings.is_empty(), "{:?}", report.findings);
+
+        // Another program has removed it, one that knows nothing of the lock.
+        let r = locked(&before);
+        let blind = Ram {
+            blind: true,
+            ..r.clone()
+        };
+        let mut v = open(&blind).unwrap();
+        let hidden = v.find(ROOT, "System Volume Information").unwrap();
+        v.remove(hidden, &name).unwrap();
         v.close().unwrap();
         let was = r.data();
-        assert!(open(&r).is_err(), "file {i}");
-        assert!(r.data() == was, "file {i}: written");
+        assert!(open(&r).is_err(), "{name}: its place is marked as free");
+        assert!(r.data() == was, "{name}: written");
     }
 }
 

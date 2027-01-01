@@ -200,7 +200,12 @@ impl<R: Raw> Volume<R> {
     fn attempt<T>(&mut self, op: impl Fn(&mut Disk<R>) -> Result<T>) -> Result<T> {
         self.disk.map = map(&mut self.disk)?;
         self.disk.begin();
-        let done = op(&mut self.disk);
+        let mut done = op(&mut self.disk);
+        if done.is_ok() && !self.disk.keeps_own() {
+            done = Err(Error::refused(
+                "without this file the disk could not be unlocked any more",
+            ));
+        }
         match done {
             Ok(_) => self.disk.keep(),
             Err(_) => self.disk.undo(),

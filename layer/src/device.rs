@@ -1,6 +1,8 @@
 //! A partition the system has opened for us, and what Swift calls.
 
 use crate::disk::{Disk, Raw};
+use crate::lock::Lock;
+use crate::open::OnlyRead;
 use crate::volume::{Id, Volume, ROOT};
 use fs_ntfs::error::Error;
 use fs_ntfs::write::FileTimes;
@@ -9,13 +11,30 @@ use std::fs::File;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
+mod locked;
 mod resize;
 
 struct Device {
     file: ManuallyDrop<File>,
     /// Where the partition starts, when the whole disk is open.
     at: u64,
+    /// The partition is locked with BitLocker.
+    lock: Option<Arc<Lock>>,
+}
+
+impl Device {
+    fn take(&self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.file
+            .read_exact_at(buf, self.at + offset)
+            .map_err(|e| format!("read: {e}"))
+    }
+    fn send(&self, offset: u64, buf: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all_at(buf, self.at + offset)
+            .map_err(|e| format!("write: {e}"))
+    }
 }
 
 /// Everything written so far is on the disk before what is written next, or, with `end`, now.
@@ -30,17 +49,22 @@ pub fn flush(file: &File, end: bool) -> Result<(), String> {
 
 impl Raw for Device {
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        self.file
-            .read_exact_at(buf, self.at + offset)
-            .map_err(|e| format!("read: {e}"))
+        match &self.lock {
+            Some(l) => l.read(offset, buf, |at, b| self.take(at, b)),
+            None => self.take(offset, buf),
+        }
     }
     fn write(&mut self, offset: u64, buf: &[u8]) -> Result<(), String> {
-        self.file
-            .write_all_at(buf, self.at + offset)
-            .map_err(|e| format!("write: {e}"))
+        match &self.lock {
+            Some(l) => l.write(offset, buf, |at, b| self.send(at, b)),
+            None => self.send(offset, buf),
+        }
     }
     fn barrier(&mut self) -> Result<(), String> {
         flush(&self.file, true)
+    }
+    fn own(&self) -> &[(u64, u64)] {
+        self.lock.as_ref().map_or(&[], |l| &l.own)
     }
 }
 
@@ -133,7 +157,7 @@ fn item(id: u64) -> Id {
 }
 
 /// Opens the NTFS partition; `at` as for `disks_format_ntfs`. `fd` has to stay open until `disks_close_ntfs`. Without `writable`
-/// nothing is ever written to it; `only_read` gets 0 or an `OnlyRead`.
+/// nothing is ever written to it; `only_read` gets 0 or an `OnlyRead`. `lock` is null, or from `disks_unlock` for this partition.
 ///
 /// # Safety
 /// `volume` has room for a pointer, `only_read` for a number, `message` for `room` bytes.
@@ -144,21 +168,29 @@ pub unsafe extern "C" fn disks_open_ntfs(
     size: u64,
     sector: u32,
     writable: bool,
+    lock: *const c_void,
     volume: *mut *mut c_void,
     only_read: *mut c_int,
     message: *mut c_char,
     room: usize,
 ) -> c_int {
     work(fd, at, size, c"".as_ptr(), message, room, |_, _| {
+        let lock = lock.cast::<Arc<Lock>>().as_ref();
         let device = || Device {
             file: ManuallyDrop::new(File::from_raw_fd(fd)),
             at,
+            lock: lock.cloned(),
         };
         let disk = || Ok(Disk::new(device(), size, sector)?);
-        let (opened, why) = match writable {
+        // The copies of what BitLocker keeps differ: whoever writes to such a disk may be the last one to open it.
+        let sound = lock.is_none_or(|l| l.sound);
+        let (opened, mut why) = match writable && sound {
             true => Volume::open_as_it_may(disk)?,
             false => Volume::open_to_read(disk)?,
         };
+        if !sound {
+            why = Some(OnlyRead::Damaged);
+        }
         *only_read = why.map_or(0, |w| w as c_int);
         *volume = Box::into_raw(Box::new(Open {
             volume: opened,
@@ -447,7 +479,7 @@ unsafe fn work(
         n if at == 0 && n != size || at.checked_add(size).is_none_or(|end| end > n) => {
             Err(format!("{size} bytes at {at} are not a partition: {n} are open").into())
         }
-        _ => act(Device { file, at }, &label),
+        _ => act(Device { file, at, lock: None }, &label),
     })
 }
 
