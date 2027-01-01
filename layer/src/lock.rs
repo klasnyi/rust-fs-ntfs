@@ -223,21 +223,32 @@ impl Lock {
             (0x0800, recovery(secret).map(|k| Sha256::digest(k))),
             (0x2000, Some(Sha256::digest(Sha256::digest(password)))),
         ];
-        let opened = ways.iter().find_map(|(kind, secret)| {
+        let opened = || {
+            ways.iter().find_map(|(kind, secret)| {
+                let mine = all
+                    .iter()
+                    .filter(|(what, _, b)| *what == 2 && b.len() > 28 && number::<2>(b, 26) == *kind);
+                // Each of them takes a quarter of a second, and damaged records may hold hundreds.
+                mine.take(WAYS)
+                    .filter_map(|(_, _, b)| {
+                        let parts = entries(&b[28..]);
+                        let salt = parts.iter().find(|p| p.1 == 3 && p.2.len() >= 20)?.2;
+                        let sealed = parts.iter().find(|p| p.1 == 5)?.2;
+                        unseal(&stretch(secret.as_ref()?, &salt[4..20]), sealed)
+                    })
+                    .next()
+            })
+        };
+        // Windows pauses the lock for updates, or has not been given any password yet: the key lies open beside the others.
+        let open = || {
             let mine = all
                 .iter()
-                .filter(|(what, _, b)| *what == 2 && b.len() > 28 && number::<2>(b, 26) == *kind);
-            // Each of them takes a quarter of a second, and damaged records may hold hundreds.
-            mine.take(WAYS)
-                .filter_map(|(_, _, b)| {
-                    let parts = entries(&b[28..]);
-                    let salt = parts.iter().find(|p| p.1 == 3 && p.2.len() >= 20)?.2;
-                    let sealed = parts.iter().find(|p| p.1 == 5)?.2;
-                    unseal(&stretch(secret.as_ref()?, &salt[4..20]), sealed)
-                })
-                .next()
-        });
-        let main = opened.ok_or(Why::Secret)?;
+                .find(|(what, _, b)| *what == 2 && b.len() > 28 && number::<2>(b, 26) == 0)?;
+            let parts = entries(&mine.2[28..]);
+            let key = parts.iter().find(|p| p.1 == 1 && p.2.len() == 36)?.2;
+            unseal(&key[4..], parts.iter().find(|p| p.1 == 5)?.2)
+        };
+        let main = open().or_else(opened).ok_or(Why::Secret)?;
         let sealed = all
             .iter()
             .find(|(what, kind, _)| (*what, *kind) == (3, 5))

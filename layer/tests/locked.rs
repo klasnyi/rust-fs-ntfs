@@ -478,6 +478,35 @@ fn damaged_records_are_not_believed() {
     }
 }
 
+/// Windows has paused the lock, or nobody has set a password: the disk opens whatever is typed, as it does in Windows.
+#[test]
+fn a_paused_lock_needs_no_secret() {
+    let (mut data, places) = start(0x8004);
+    let clear = [7u8; 32];
+    let parts = [
+        entry(0, 1, &[&0x2000u32.to_le_bytes()[..], &clear].concat()),
+        entry(0, 5, &seal(&clear, [3; 12], &[&[0; 12][..], &[5; 32]].concat())),
+    ];
+    let way = entry(2, 8, &[&[0; 28][..], &parts.concat()].concat());
+    for p in &places[..3] {
+        let b = &mut data[*p as usize..][..64 << 10];
+        let end = 64 + u32::from_le_bytes(b[64..68].try_into().unwrap()) as usize;
+        b[end..end + way.len()].copy_from_slice(&way);
+        let size = (end + way.len()).next_multiple_of(16);
+        b[end + way.len()..size].fill(0);
+        b[64..68].copy_from_slice(&((end + way.len() - 64) as u32).to_le_bytes());
+        b[8..10].copy_from_slice(&(size as u16 / 16).to_le_bytes());
+        b[size..size + 2].copy_from_slice(&((65536 - size) as u16).to_le_bytes());
+        sum(b);
+    }
+    for s in ["", "что угодно", SECRET, RECOVERY] {
+        let r = Ram::new(data.clone(), Some(Arc::new(unlock(&data, s).unwrap())));
+        let mut v = Volume::open(disk(&r), false).unwrap();
+        let folder = v.find(ROOT, "папка").unwrap();
+        assert_eq!(v.list(folder).unwrap().len(), 100, "{s}");
+    }
+}
+
 /// Hundreds of passwords in damaged records: the answer does not take minutes.
 #[test]
 fn many_ways_in_do_not_take_for_ever() {
