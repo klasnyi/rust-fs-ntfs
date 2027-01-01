@@ -26,8 +26,8 @@ pub enum Why {
 
 /// A copy of the records takes so much of the disk.
 const RECORDS: usize = 64 << 10;
-/// So many passwords, and so many recovery keys, of one disk are tried.
-const WAYS: usize = 8;
+/// So many passwords, and so many recovery keys, of one disk are tried: a quarter of a minute at most.
+const WAYS: usize = 64;
 const SIGN: &[u8] = b"-FVE-FS-";
 /// By this a disk is known whose first sectors look like a sound FAT32: an older Windows finds a program there that reads the disk.
 const MARK: [u8; 16] = *b"\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01";

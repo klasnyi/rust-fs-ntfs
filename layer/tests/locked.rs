@@ -506,7 +506,7 @@ fn many_ways_in_do_not_take_for_ever() {
     }
     let begun = std::time::Instant::now();
     assert_eq!(unlock(&data, SECRET).err(), Some(Why::Secret));
-    assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+    assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
 }
 
 /// Anything may be there instead, with a sum that agrees: an answer, never a crash, and no place past the disk.
