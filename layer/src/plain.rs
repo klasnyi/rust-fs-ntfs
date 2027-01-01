@@ -33,6 +33,8 @@ pub struct Plain<R: Raw> {
     has_log: bool,
     /// The pieces of the file read last: its path, where they lie, how long it is, how much of it is there.
     last: Option<(String, Vec<(u64, u64)>, u64, u64)>,
+    /// The folder listed last: to look for each of its files anew takes long where there are thousands.
+    seen: Option<(String, HashMap<String, Entry>)>,
     /// The names of the folder files were put into last, as `Engine::key` gives them.
     known: Option<(String, HashSet<Vec<u16>>)>,
 }
@@ -105,6 +107,7 @@ impl<R: Raw> Plain<R> {
             device,
             has_log: !log.is_empty(),
             last: None,
+            seen: None,
             known: None,
         };
         p.start()?;
@@ -128,7 +131,7 @@ impl<R: Raw> Plain<R> {
             drop(old);
             self.disk.get().deaf = false;
         }
-        (self.last, self.known) = (None, None);
+        (self.last, self.seen, self.known) = (None, None, None);
         if self.shape.format == Format::ExFat && self.shape.bits.is_empty() {
             let v = fs_exfat::volume::Volume::open(self.disk.clone()).map_err(|e| Error::io(e.to_string()))?;
             let place = v.metadata().bitmaps[0].ok_or_else(|| Error::io("the volume has no map of its clusters"))?;
@@ -275,7 +278,7 @@ impl<R: Raw> Plain<R> {
         if !self.writable {
             return Err(Error::refused("the volume is only read"));
         }
-        self.last = None;
+        (self.last, self.seen) = (None, None);
         for again in [false, true] {
             let (disk, shape) = (self.disk.clone(), self.shape.clone());
             disk.get().begin();
@@ -386,6 +389,7 @@ impl<R: Raw> Plain<R> {
     pub fn look(&mut self, folder: u64, mut each: impl FnMut(u64, Entry)) -> Result<()> {
         let folder = self.path(folder)?;
         let all = self.engine()?.list(&folder)?;
+        self.seen = Some((folder.clone(), all.iter().map(|e| (e.name.clone(), e.clone())).collect()));
         for mut e in all {
             if !(folder.is_empty() && e.name == LOG) {
                 // A slash comes only from damage, and the path would lead to another file.
@@ -398,6 +402,10 @@ impl<R: Raw> Plain<R> {
     }
 
     fn entry(&mut self, path: &str) -> Result<Entry> {
+        let (folder, name) = parent(path);
+        if let Some(e) = self.seen.as_ref().filter(|s| s.0 == folder).and_then(|s| s.1.get(name)) {
+            return Ok(e.clone());
+        }
         let e = self.engine()?.stat(path)?;
         let same = e.name == parent(path).1;
         same.then_some(e).ok_or_else(|| Error::not_found(path))

@@ -49,6 +49,7 @@ macro_rules! device {
 }
 device!(fs_core);
 
+#[derive(Clone)]
 pub struct Entry {
     pub name: String,
     pub is_folder: bool,
