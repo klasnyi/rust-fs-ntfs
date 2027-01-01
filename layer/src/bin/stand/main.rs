@@ -54,7 +54,7 @@ impl FileExt for File {
     fn read_exact_at(&self, buf: &mut [u8], at: u64) -> std::io::Result<()> {
         let mut f = self;
         std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(at))?;
-        f.read_exact(buf)
+        std::io::Read::read_exact(&mut f, buf)
     }
     fn write_all_at(&self, buf: &[u8], at: u64) -> std::io::Result<()> {
         let mut f = self;
