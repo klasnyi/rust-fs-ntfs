@@ -19,8 +19,8 @@
 //! does not remove or rename are damaged, what is broken. Then it opens the disk as the program on a
 //! Mac would, with our journal, and wants a whole disk that takes files again. Of a file that it changes in place, the
 //! part before the first change must survive.
-//! A partition locked with BitLocker is opened with the password or the recovery key in `STAND_SECRET`; the log and the power cut
-//! are under the lock, with what really goes to the disk.
+//! A partition locked with BitLocker, `STAND_LENGTH` bytes long, is opened with the password or the recovery key in `STAND_SECRET`;
+//! the log and the power cut are under the lock, with what really goes to the disk.
 
 mod states;
 
@@ -98,7 +98,8 @@ impl Image {
         let mut boot = [0; 512];
         file.read_exact_at(&mut boot, offset).map_err(err(path))?;
         let sector = u64::from(u16::from_le_bytes([boot[11], boot[12]])).max(SECTOR);
-        let size = match device {
+        let length = std::env::var("STAND_LENGTH").ok().map(|s| s.parse().unwrap());
+        let size = match device.or(length) {
             Some(size) => size,
             None => (file.metadata().map_err(err(path))?.len() - offset) / sector * sector,
         };

@@ -53,7 +53,8 @@ def lock():
               f"foreach ($i in 1..600) {{ if ((Get-BitLockerVolume {v}).VolumeStatus -eq 'FullyEncrypted') {{ break }}; Start-Sleep 1 }}; $b = Get-BitLockerVolume {v}; \"$($b.VolumeStatus) $($b.EncryptionMethod)\"")
     print('the lock:', r.stdout.strip(), r.stderr.strip()[:300]); assert r.stdout.strip() == f'FullyEncrypted {how}', 'not locked'
     detach()
-    os.environ['STAND_SECRET'] = PASSWORD
+    with open(IMG, 'rb') as f: f.seek(0 if SECTOR == 512 else first_block()); m = f.read(512)
+    os.environ |= {'STAND_SECRET': PASSWORD, 'STAND_LENGTH': str(struct.unpack('<I', m[458:462])[0] * SECTOR)}
 
 
 def own(off):
