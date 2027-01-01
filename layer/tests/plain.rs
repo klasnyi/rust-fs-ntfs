@@ -244,7 +244,10 @@ fn remove(v: &mut Plain<Ram>, path: &str) -> Result<(), Error> {
 
 /// A volume with files of an earlier time, in pieces here and there.
 fn with_files(format: Format) -> (Ram, Files) {
-    let ram = fresh(format);
+    with_files_in(format, 4096)
+}
+fn with_files_in(format: Format, cluster: u32) -> (Ram, Files) {
+    let ram = fresh_with(format, cluster);
     let mut v = open(&ram, format);
     let folder = v.create(0, "Фото и й", true).unwrap();
     v.create(folder, "Внутри", true).unwrap();
@@ -720,12 +723,14 @@ fn what_others_have_written_stays() {
 fn power_cuts_in_a_file_changed_in_place() {
     std::thread::scope(|s| {
         ALL.iter()
-            .for_each(|f| drop(s.spawn(|| power_cuts_in_a_file_changed_in_place_in(*f))))
+            .for_each(|f| drop(s.spawn(|| power_cuts_in_a_file_changed_in_place_in(*f, 4096))));
+        // One cluster is as long as what goes past the queue.
+        s.spawn(|| power_cuts_in_a_file_changed_in_place_in(Format::ExFat(512), 128 << 10));
     });
 }
-fn power_cuts_in_a_file_changed_in_place_in(format: Format) {
+fn power_cuts_in_a_file_changed_in_place_in(format: Format, cluster: u32) {
     {
-        let (ram, old) = with_files(format);
+        let (ram, old) = with_files_in(format, cluster);
         let mut v = open(&ram, format);
         v.create(0, "начало", false).unwrap();
         v.sync().unwrap();
@@ -831,6 +836,79 @@ fn a_folder_has_no_place_for_more() {
     v.close().unwrap();
 }
 
+/// No room for the journal, and the only place for a new file is that of the one deleted right before it.
+#[test]
+fn power_cuts_in_the_place_of_a_deleted_file() {
+    std::thread::scope(|s| {
+        ALL.iter()
+            .for_each(|f| drop(s.spawn(|| power_cuts_in_the_place_of_a_deleted_file_in(*f))))
+    });
+}
+fn power_cuts_in_the_place_of_a_deleted_file_in(format: Format) {
+    let (ram, _) = with_files(format);
+    let mut v = open(&ram, format);
+    put(&mut v, "/старый", &bytes(8, 600_000)).unwrap();
+    remove(&mut v, "/.silidisk-files-x").unwrap();
+    v.close().unwrap();
+    // Past our own way: with it the journal would be there already.
+    let rest = vec![5; open(&ram, format).free().unwrap() as usize - 300_000];
+    if let Format::ExFat(_) = format {
+        let mut other = fs_exfat::write::WriteVolume::mount(ram.clone()).unwrap();
+        other.write_file("большой", &rest).unwrap();
+        other.unmount().unwrap();
+    } else {
+        let mut other = fs_fat32::write::WriteVolume::mount(ram.clone()).unwrap();
+        let f = other.create_file("большой").unwrap();
+        other.write(&f, 0, &rest).unwrap();
+        other.unmount().unwrap();
+    }
+    let mut v = open(&ram, format);
+    let (before, old) = (ram.data(), files(&mut v).unwrap());
+    ram.0.lock().unwrap().log.clear();
+    remove(&mut v, "/старый").unwrap();
+    let new = v.create(0, "новый", false).unwrap();
+    v.write(new, 0, &bytes(9, 600_000)).unwrap();
+    v.close().unwrap();
+    assert_eq!(files(&mut v).unwrap()["/новый"].0, 600_000);
+    let log = std::mem::take(&mut ram.0.lock().unwrap().log);
+    states(format, &before, &log, |n, d| {
+        let now = files(&mut open(&Ram::of(d), format)).unwrap_or_else(|e| panic!("{format:?}, write {n}: {e:?}"));
+        for (k, is) in &old {
+            let gone = k == "/старый" && !now.contains_key(k);
+            assert!(gone || now.get(k) == Some(is), "{format:?}, write {n}: {k}");
+        }
+    });
+}
+
+/// What was replaced cannot be deleted: a part of it is free by the map. Nobody hears of it, and the next ones are replaced too.
+#[test]
+fn the_replaced_one_stays() {
+    let format = Format::ExFat(512);
+    let (ram, _) = with_files(format);
+    let mut d = ram.data();
+    let s = ntfs_layer::plain::shape::Shape::read(&d[..512], format.size()).unwrap();
+    let root = s.place(s.root) as usize;
+    let number = |d: &[u8], at: usize| u32::from_le_bytes(d[at + 20..at + 24].try_into().unwrap());
+    let map = (root..).step_by(32).find(|&i| d[i] == 0x81).unwrap();
+    let name: Vec<u8> = "фильм.mov".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let film = number(&d, place(&d, &name) - 2 - 32) + 1;
+    let byte = s.place(number(&d, map).into()) as usize + (film as usize - 2) / 8;
+    d[byte] &= !(1 << ((film - 2) % 8));
+    let mut v = open(&Ram::of(d), format);
+    for name in ["/фильм.mov", "/пустой", "/Фото и й/снимок 1.jpg"] {
+        put(&mut v, name, b"new").unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+    let now = files(&mut v).unwrap();
+    assert!(["/фильм.mov", "/пустой", "/Фото и й/снимок 1.jpg"]
+        .iter()
+        .all(|n| now[*n].0 == 3));
+    assert!(
+        now.keys().any(|k| k.starts_with("/.silidisk-files-x/0")),
+        "the damaged one was deleted after all"
+    );
+    v.close().unwrap();
+}
+
 /// No place for another name in the root, and our journal is one: files are deleted all the same.
 #[test]
 fn a_full_root() {
@@ -933,6 +1011,14 @@ fn small_things() {
         v.write(other, 0, b"12345").unwrap();
         assert_ne!(f, other);
         assert_eq!(v.read(f, 0, &mut [0; 4]).unwrap_err().kind(), Kind::NotFound);
+        // The first half of it is done, and the second one cannot be: nothing of it stays.
+        let folder = v.create(0, "А", true).unwrap();
+        let inside = v.create(folder, "x", false).unwrap();
+        v.write(inside, 0, b"12").unwrap();
+        assert!(v.rename(0, "А", folder, "x", true).is_err());
+        assert_eq!(files(&mut v).unwrap()["/А/x"].0, 2, "{format:?}");
+        v.create(folder, "y", false).unwrap();
+        v.sync().unwrap();
         // Names that only some programs take for one.
         for name in ["Strasse.txt", "Straße.txt", "Οδός", "ΟΔΌΣ 2"] {
             put(&mut v, &format!("/{name}"), name.as_bytes()).unwrap_or_else(|e| panic!("{format:?} {name}: {e:?}"));
