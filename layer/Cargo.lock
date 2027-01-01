@@ -137,6 +137,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "libc",
+ "rust-fs-core 0.5.1",
+ "rust-fs-core 0.7.1",
+ "rust-fs-exfat",
+ "rust-fs-fat32",
  "rust-fs-ntfs",
  "sha2",
 ]
@@ -161,6 +165,16 @@ dependencies = [
 
 [[package]]
 name = "rust-fs-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5565c39c9e33464399bb7ad1c2061d52d113ffacce8a23af919e69347969552"
+dependencies = [
+ "serde",
+ "sha2",
+]
+
+[[package]]
+name = "rust-fs-core"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0d24900983564472f0aa60cebc90523f75e25c6386aa4404d0c135a090bfc8a"
@@ -170,12 +184,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-fs-exfat"
+version = "0.4.1"
+source = "git+https://github.com/antimatter-studios/rust-fs-exfat?rev=80e75dcdd7#80e75dcdd7a0243e4f10503a1ec8b62bfc8fe631"
+dependencies = [
+ "libc",
+ "rust-fs-core 0.7.1",
+ "serde",
+ "sha2",
+]
+
+[[package]]
+name = "rust-fs-fat32"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "777a2f29eec06eaf3ab8cf1f1b6f781de2f0a44332f162ceae1703cb03fd9dd2"
+dependencies = [
+ "libc",
+ "rust-fs-core 0.5.1",
+ "serde",
+]
+
+[[package]]
 name = "rust-fs-ntfs"
 version = "0.13.0"
 dependencies = [
  "libc",
  "log",
- "rust-fs-core",
+ "rust-fs-core 0.7.1",
  "serde",
  "sha2",
 ]

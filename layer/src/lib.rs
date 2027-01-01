@@ -13,5 +13,6 @@ pub mod lock;
 pub mod look;
 pub mod names;
 mod open;
+pub mod plain;
 pub mod resize;
 pub mod volume;

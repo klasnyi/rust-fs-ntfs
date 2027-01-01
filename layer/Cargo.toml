@@ -11,6 +11,12 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 rust-fs-ntfs = { path = ".." }
+# exFAT and FAT32, by the author of the engine, for partitions locked with BitLocker.
+# 0.4.1, which crates.io does not have: the published 0.4.0 needs an older core.
+rust-fs-exfat = { git = "https://github.com/antimatter-studios/rust-fs-exfat", rev = "80e75dcdd7" }
+rust-fs-fat32 = "=0.2.1"
+rust-fs-core = { version = "=0.7.1" }
+fat-core = { package = "rust-fs-core", version = "=0.5.1" }
 # Already in the tree: the engine uses it.
 sha2 = "0.10"
 # Disks locked with BitLocker.
