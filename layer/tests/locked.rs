@@ -16,6 +16,9 @@ const SIZE: u64 = 16 << 20;
 const SECRET: &str = "пароль й";
 /// As Windows gives them: each six digits are divisible by 11.
 const RECOVERY: &str = "000011-000022-000033-000044-000055-000066-000077-720885";
+/// As Windows marks a finished disk, and one it has stopped half way with.
+const MARK: [u8; 16] = *b"\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01";
+const HALF: [u8; 16] = *b"\x3b\x4d\xa8\x92\x80\xdd\x0e\x4d\x9e\x4e\xb1\xe3\x28\x4e\xae\xd8";
 const WORDS: &[u8] = b"nobody may read this on a locked disk. ";
 
 /// A disk that stops taking writes after so many of them. The power is cut under the lock.
@@ -204,9 +207,7 @@ fn start_with(method: u16, first: usize) -> (Vec<u8>, [u64; 4]) {
     raw[..512].fill(0);
     let told = if first == 16 { 176 } else { 440 };
     raw[3..11].copy_from_slice(if first == 16 { b"-FVE-FS-" } else { b"MSWIN4.1" });
-    if first > 16 {
-        raw[424..440].copy_from_slice(&0x01d0_e339_a3f6_9983_4ad8_2e29_4967_d63b_u128.to_le_bytes());
-    }
+    raw[told - 16..told].copy_from_slice(&MARK);
     raw[11..13].copy_from_slice(&512u16.to_le_bytes());
     for (i, at) in places[..3].iter().enumerate() {
         raw[told + i * 8..][..8].copy_from_slice(&at.to_le_bytes());
@@ -507,6 +508,29 @@ fn a_paused_lock_needs_no_secret() {
     }
 }
 
+/// The records of such a disk say that it is finished (seen on disks of Windows, 5 and 93 per cent). What is not encrypted yet would be read
+/// as noise, and what is written there nobody could read.
+#[test]
+fn a_disk_windows_has_stopped_half_way_with_is_refused() {
+    for (first, at) in [(16, 160), (1000, 424)] {
+        let (data, _) = start_with(0x8004, first);
+        assert!(unlock(&data, SECRET).is_ok());
+        let mut half = data.clone();
+        half[at..at + 16].copy_from_slice(&HALF);
+        assert_eq!(unlock(&half, SECRET).err(), Some(Why::Unfinished), "the mark");
+    }
+    let (mut data, _) = start(0x8004);
+    data[200..208].copy_from_slice(&66_125_824u64.to_le_bytes());
+    assert_eq!(
+        unlock(&data, SECRET).err(),
+        Some(Why::Unfinished),
+        "what is done so far is kept beside"
+    );
+    data[200..208].fill(0);
+    data[165] ^= 1;
+    assert_eq!(unlock(&data, SECRET).err(), Some(Why::Unknown), "a mark nobody knows");
+}
+
 /// Hundreds of passwords in damaged records: the answer does not take minutes.
 #[test]
 fn many_ways_in_do_not_take_for_ever() {
@@ -533,9 +557,15 @@ fn many_ways_in_do_not_take_for_ever() {
         b[size..size + 2].copy_from_slice(&((65536 - size) as u16).to_le_bytes());
         sum(b);
     }
-    let begun = std::time::Instant::now();
-    assert_eq!(unlock(&data, SECRET).err(), Some(Why::Secret));
-    assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
+    // Against one try on the same Mac, which may be busy.
+    let time = |d: &[u8], s: &str| {
+        let begun = std::time::Instant::now();
+        assert_eq!(unlock(d, s).err(), Some(Why::Secret));
+        begun.elapsed()
+    };
+    let one = time(&start(0x8004).0, "не тот");
+    let all = time(&data, SECRET);
+    assert!(all < one * 200, "{one:?} {all:?}");
 }
 
 /// Anything may be there instead, with a sum that agrees: an answer, never a crash, and no place past the disk.

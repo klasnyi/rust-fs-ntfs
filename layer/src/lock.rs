@@ -29,8 +29,10 @@ const RECORDS: usize = 64 << 10;
 /// So many passwords, and so many recovery keys, of one disk are tried: a quarter of a minute at most.
 const WAYS: usize = 64;
 const SIGN: &[u8] = b"-FVE-FS-";
-/// By this a disk is known whose first sectors look like a sound FAT32: an older Windows finds a program there that reads the disk.
+/// Everything on the disk is encrypted. Near it are the places of the records.
 const MARK: [u8; 16] = *b"\x3b\xd6\x67\x49\x29\x2e\xd8\x4a\x83\x99\xf6\xa3\x39\xe3\xd0\x01";
+/// Windows has stopped half way, or is at it, in either direction. Nothing else on the disk says so: the records tell of a finished one.
+const HALF: [u8; 16] = *b"\x3b\x4d\xa8\x92\x80\xdd\x0e\x4d\x9e\x4e\xb1\xe3\x28\x4e\xae\xd8";
 
 pub struct Lock {
     sector: usize,
@@ -178,17 +180,22 @@ impl Lock {
         let step = sector as usize;
         let mut boot = vec![0; step.max(512)];
         read(0, &mut boot).map_err(Why::Disk)?;
-        let told = match () {
-            _ if &boot[3..11] == SIGN => 176,
-            _ if boot[424..440] == MARK => 440,
+        // Or the first sectors look like a sound FAT32: an older Windows finds a program there that reads the disk.
+        let told = if &boot[3..11] == SIGN { 160 } else { 424 };
+        let more = boot[told + 40..told + 56].iter().any(|b| *b != 0);
+        match &boot[told..told + 16] {
+            m if *m == HALF => return Err(Why::Unfinished),
+            m if *m == MARK && told == 160 && more => return Err(Why::Unfinished),
+            m if *m == MARK => {}
+            _ if told == 160 => return Err(Why::Unknown),
             _ => return Err(Why::Plain),
-        };
+        }
         // exFAT keeps zero there.
         if ![0, sector.into()].contains(&number::<2>(&boot, 11)) {
             return Err(Why::Unknown);
         }
         let inside = |at: u64, len: u64| at % sector as u64 == 0 && at.checked_add(len).is_some_and(|e| e <= size);
-        let places = [told, told + 8, told + 16].map(|at| number::<8>(&boot, at));
+        let places = [told + 16, told + 24, told + 32].map(|at| number::<8>(&boot, at));
         let mut copies = vec![];
         for at in places.into_iter().filter(|at| inside(*at, RECORDS as u64)) {
             let mut b = vec![0; RECORDS];
