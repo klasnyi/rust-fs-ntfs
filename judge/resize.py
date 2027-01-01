@@ -92,6 +92,7 @@ def judge(what, was, clean=True):
     bad += not ok
     print('OK ' if ok else 'BAD', what, '| opens', there, '| files', len(was), 'the same', now == was, '| chkdsk', a.returncode, b and b.returncode, '| size', size, after, flush=True)
     if not ok: print('   ', ' '.join(a.stdout.split())[-600:])
+    if b and b.returncode: print('    /scan said:', ' '.join((b.stdout + b.stderr).split())[-1500:], flush=True)
     detach()
 
 
