@@ -107,7 +107,6 @@ macro_rules! device {
     };
 }
 device!(fs_core);
-device!(fat_core);
 
 fn fresh(format: Format) -> Ram {
     let ram = Ram::of(vec![0; format.size() as usize]);

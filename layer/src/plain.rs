@@ -35,6 +35,8 @@ pub struct Plain<R: Raw> {
     has_log: bool,
     /// The pieces of the file read last: its path, where they lie, how long it is, how much of it is there.
     last: Option<(String, Vec<(u64, u64)>, u64, u64)>,
+    /// The names of the folder files were put into last, as `Engine::key` gives them.
+    known: Option<(String, HashSet<Vec<u16>>)>,
 }
 
 /// The numbers of paths, for all volumes: they have to stay after the Mac has slept and the volume was opened anew.
@@ -93,6 +95,7 @@ impl<R: Raw> Plain<R> {
             device,
             has_log: !log.is_empty(),
             last: None,
+            known: None,
         };
         p.start()?;
         let mut why = None;
@@ -115,7 +118,7 @@ impl<R: Raw> Plain<R> {
             drop(old);
             self.disk.get().deaf = false;
         }
-        self.last = None;
+        (self.last, self.known) = (None, None);
         if self.shape.format == Format::ExFat && self.shape.bits.is_empty() {
             let v = fs_exfat::volume::Volume::open(self.disk.clone()).map_err(|e| Error::io(e.to_string()))?;
             let place = v.metadata().bitmaps[0].ok_or_else(|| Error::io("the volume has no map of its clusters"))?;
@@ -367,11 +370,34 @@ impl<R: Raw> Plain<R> {
     }
 
     fn entry(&mut self, path: &str) -> Result<Entry> {
+        let e = self.engine()?.stat(path)?;
+        let same = e.name == parent(path).1;
+        same.then_some(e).ok_or_else(|| Error::not_found(path))
+    }
+
+    /// Whether the folder has such a name. It is asked of the disk once, and then remembered.
+    fn has_name(&mut self, folder: &str, name: &str) -> Result<bool> {
+        if self.known.as_ref().is_none_or(|k| k.0 != folder) {
+            let v = self.engine()?;
+            let all = v.list(folder)?.iter().map(|e| v.key(&e.name)).collect();
+            self.known = Some((folder.into(), all));
+        }
+        let key = self.engine()?.key(name);
+        Ok(self.known.as_ref().is_some_and(|k| k.1.contains(&key)))
+    }
+
+    /// A name has come to a folder, or gone from it.
+    fn know(&mut self, path: &str, is_there: bool) -> Result<()> {
         let (folder, name) = parent(path);
-        let all = self.engine()?.list(folder)?;
-        all.into_iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| Error::not_found(path))
+        let key = self.engine()?.key(name);
+        if let Some((_, all)) = self.known.as_mut().filter(|k| k.0 == folder) {
+            if is_there {
+                all.insert(key);
+            } else {
+                all.remove(&key);
+            }
+        }
+        Ok(())
     }
 
     pub fn read(&mut self, file: u64, at: u64, buf: &mut [u8]) -> Result<usize> {
@@ -406,6 +432,7 @@ impl<R: Raw> Plain<R> {
         self.begin()?;
         let path = join(&self.path(folder)?, name);
         self.act(|v, _, _| v.create(&path, is_folder))?;
+        self.know(&path, true)?;
         Ok(self.number(&path))
     }
 
@@ -441,7 +468,7 @@ impl<R: Raw> Plain<R> {
         }
         self.act(|v, _, _| v.remove(path, e.is_folder))?;
         self.has_moved(path, None);
-        Ok(())
+        self.know(path, false)
     }
 
     /// With `replace` a file or an empty folder in the way goes, but only after the new one is in its place.
@@ -450,8 +477,11 @@ impl<R: Raw> Plain<R> {
         let (from, to) = (join(&self.path(folder)?, name), join(&self.path(to)?, new));
         // One of the engines would replace a file without a word.
         let at = parent(&to).0;
-        let there = self.engine()?.list(at)?.into_iter().find(|e| alike(&e.name, new));
-        let there = there.map(|e| (join(at, &e.name), e.is_folder)).filter(|t| t.0 != from);
+        let mut there = None;
+        if self.has_name(at, new)? {
+            let e = self.engine()?.stat(&to)?;
+            there = Some((join(at, &e.name), e.is_folder)).filter(|t| t.0 != from);
+        }
         let old = match there {
             Some(_) if !replace => return Err(Error::exists(to)),
             Some((was, is_folder)) => {
@@ -469,17 +499,13 @@ impl<R: Raw> Plain<R> {
             None => self.act(|v, _, _| v.rename(&from, &to)).map(|()| None)?,
         };
         self.has_moved(&from, Some(&to));
+        self.know(&from, false)?;
+        self.know(&to, true)?;
         match old {
             Some(aside) => self.remove_path(&aside),
             None => Ok(()),
         }
     }
-}
-
-fn alike(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(char::to_uppercase)
-        .eq(b.chars().flat_map(char::to_uppercase))
 }
 
 /// A folder of exFAT in a row: its length is that of its clusters.

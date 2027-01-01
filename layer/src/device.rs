@@ -631,6 +631,13 @@ mod tests {
         }
     }
 
+    fn ntfs(v: &mut Kept<Ram>) -> &mut Volume<Ram> {
+        match v {
+            Kept::Ntfs(v) => v,
+            Kept::Plain(_) => unreachable!("it was formatted as NTFS"),
+        }
+    }
+
     fn open() -> (Open<Ram>, Ram) {
         let r = Ram(Arc::new(Mutex::new(vec![0; SIZE as usize])));
         crate::format::format(r.clone(), SIZE, 512, "").unwrap();
@@ -647,20 +654,20 @@ mod tests {
     #[test]
     fn after_the_engine_has_stopped_nothing_goes_to_the_disk() {
         let (mut o, r) = open();
-        o.act(|v| v.create(ROOT, "a", false).map(|_| ())).unwrap();
+        o.act(|v| ntfs(v).create(ROOT, "a", false).map(|_| ())).unwrap();
         let was = r.0.lock().unwrap().clone();
         let mut message = [0; 64];
         let done = unsafe {
             guard(message.as_mut_ptr(), message.len(), || {
                 o.act(|v| {
-                    v.create(ROOT, "b", false)?;
+                    ntfs(v).create(ROOT, "b", false)?;
                     panic!("as if the engine had an error in it")
                 })
             })
         };
         assert_eq!(done, libc::EIO);
-        assert!(o.act(|v| v.sync()).is_err());
-        assert!(o.act(|v| v.close()).is_err(), "it must not be called closed");
+        assert!(o.act(|v| ntfs(v).sync()).is_err());
+        assert!(o.act(|v| ntfs(v).close()).is_err(), "it must not be called closed");
         assert!(*r.0.lock().unwrap() == was);
     }
 

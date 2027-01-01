@@ -1,0 +1,23 @@
+# rust-fs-fat32 0.2.1 by Antimatter Studios, MIT, see LICENSE and README.md here.
+[package]
+name = "rust-fs-fat32"
+version = "0.2.1"
+edition = "2021"
+license = "MIT"
+description = "FAT12, FAT16 and FAT32 filesystem driver, read-only unless mounted for writing"
+repository = "https://github.com/antimatter-studios/rust-fs-fat"
+
+[lib]
+name = "fs_fat32"
+
+[features]
+cli = []
+oracle = []
+windows-oracle = []
+
+[dependencies]
+rust-fs-core = { version = "=0.7.1", features = ["layers"] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

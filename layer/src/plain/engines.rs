@@ -48,7 +48,6 @@ macro_rules! device {
     };
 }
 device!(fs_core);
-device!(fat_core);
 
 pub struct Entry {
     pub name: String,
@@ -63,6 +62,33 @@ pub struct Entry {
     /// As long as this there is something on the disk, and zeros after it.
     pub valid: u64,
     pub encrypted: bool,
+}
+
+fn exfat_entry(e: &fs_exfat::directory::DirectoryEntry) -> Entry {
+    Entry {
+        name: e.name().into(),
+        is_folder: e.is_directory(),
+        size: if e.is_directory() { 0 } else { e.stream().data_length() },
+        created: exfat_time(&e.timestamps().created),
+        modified: exfat_time(&e.timestamps().modified),
+        first: e.stream().first_cluster().into(),
+        in_a_row: e.stream().no_fat_chain(),
+        valid: e.stream().valid_data_length(),
+        encrypted: e.attributes() & ENCRYPTED != 0,
+    }
+}
+fn fat_entry(e: fs_fat32::write::EntryInfo) -> Entry {
+    Entry {
+        is_folder: e.is_dir,
+        size: e.size.into(),
+        created: fat_time(e.created),
+        modified: fat_time(e.modified),
+        first: e.first_cluster.into(),
+        in_a_row: false,
+        valid: e.size.into(),
+        encrypted: false,
+        name: e.name,
+    }
 }
 
 pub enum Engine<R: Raw> {
@@ -171,33 +197,33 @@ impl<R: Raw> Engine<R> {
                 } else {
                     v.reader().read_directory_path(folder)
                 };
-                let all = all.map_err(exfat)?.into_iter().map(|e| Entry {
-                    name: e.name().into(),
-                    is_folder: e.is_directory(),
-                    size: if e.is_directory() { 0 } else { e.stream().data_length() },
-                    created: exfat_time(&e.timestamps().created),
-                    modified: exfat_time(&e.timestamps().modified),
-                    first: e.stream().first_cluster().into(),
-                    in_a_row: e.stream().no_fat_chain(),
-                    valid: e.stream().valid_data_length(),
-                    encrypted: e.attributes() & ENCRYPTED != 0,
-                });
-                Ok(all.collect())
+                Ok(all.map_err(exfat)?.iter().map(exfat_entry).collect())
             }
-            Engine::Fat(v) => {
-                let all = v.read_dir(folder).map_err(fat)?.into_iter().map(|e| Entry {
-                    is_folder: e.is_dir,
-                    size: e.size.into(),
-                    created: fat_time(e.created),
-                    modified: fat_time(e.modified),
-                    first: e.first_cluster.into(),
-                    in_a_row: false,
-                    valid: e.size.into(),
-                    encrypted: false,
-                    name: e.name,
-                });
-                Ok(all.collect())
-            }
+            Engine::Fat(v) => Ok(v.read_dir(folder).map_err(fat)?.into_iter().map(fat_entry).collect()),
+        }
+    }
+
+    /// One file or folder; in which letters the last name is written does not matter.
+    pub fn stat(&self, path: &str) -> Result<Entry> {
+        match self {
+            Engine::ExFat(v) => match v.reader().lookup(path).map_err(exfat)?.entry() {
+                Some(e) => Ok(exfat_entry(e)),
+                None => Err(Error::is_directory("the root")),
+            },
+            Engine::Fat(v) => v.stat(path).map_err(fat).map(fat_entry),
+        }
+    }
+
+    /// The name as it is compared with others in this volume.
+    pub fn key(&self, name: &str) -> Vec<u16> {
+        match self {
+            Engine::ExFat(v) => name.encode_utf16().map(|u| v.reader().upcase().map(u)).collect(),
+            Engine::Fat(_) => name
+                .chars()
+                .flat_map(char::to_uppercase)
+                .collect::<String>()
+                .encode_utf16()
+                .collect(),
         }
     }
 
