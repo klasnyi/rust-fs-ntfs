@@ -660,6 +660,41 @@ fn power_cuts_and_the_place_of_our_name() {
         (1..7).for_each(|more| drop(s.spawn(move || cuts_in(Format::ExFat(512), 4096, false, more))));
     });
 }
+/// On FAT a half of our name would be a file called SILIDI~1.
+#[test]
+fn power_cuts_and_half_of_our_name_on_fat() {
+    // On FAT32 here every sector of the root is a cluster, and the two halves are two writes.
+    std::thread::scope(|s| {
+        for format in [Format::Fat16, Format::Fat32] {
+            (0..32).for_each(|more| drop(s.spawn(move || half_of_our_name_on_fat(format, more))));
+        }
+    });
+}
+fn half_of_our_name_on_fat(format: Format, more: usize) {
+    let (ram, _) = with_files(format);
+    (0..4 + more / 2).for_each(|i| elsewhere(&ram, format, &format!("X{i}"), &[1; 600], &[]));
+    // At the end of the root, and where another long name has been.
+    if more % 2 == 0 {
+        let hole = "дырка ровно под наше имя".to_string();
+        elsewhere(&ram, format, &hole, &[], &[]);
+        elsewhere(&ram, format, "Y0", &[], &[]);
+        elsewhere(&ram, format, "Y1", &[], &[hole]);
+    }
+    let before = ram.data();
+    ram.0.lock().unwrap().log.clear();
+    let mut v = open(&ram, format);
+    v.remove(0, "X0").unwrap();
+    v.close().unwrap();
+    let log = std::mem::take(&mut ram.0.lock().unwrap().log);
+    states(format, &before, &log, |n, d| {
+        let mut shown = vec![];
+        open(&Ram::of(d), format).look(0, |_, e| shown.push(e.name)).unwrap();
+        assert!(
+            !shown.iter().any(|n| n.starts_with("SILIDI")),
+            "{more}, write {n}: {shown:?}"
+        );
+    });
+}
 /// So small that the root itself grows: half way its chain leads to nothing, and our journal is in it.
 #[test]
 fn power_cuts_when_the_root_grows() {
@@ -1238,6 +1273,17 @@ fn small_things() {
         assert_eq!(files(&mut v).unwrap()["/А/x"].0, 2, "{format:?}");
         v.create(folder, "y", false).unwrap();
         v.sync().unwrap();
+        // What is known of a folder that has been listed is not of the time before a change.
+        v.look(0, |_, _| ()).unwrap();
+        let y = v.create(0, "длина", false).unwrap();
+        v.look(0, |_, _| ()).unwrap();
+        v.write(y, 0, b"12345").unwrap();
+        let mut b = [0; 9];
+        assert_eq!(
+            (v.read(y, 0, &mut b).unwrap(), &b[..5]),
+            (5, &b"12345"[..]),
+            "{format:?}"
+        );
         // Names that only some programs take for one.
         for name in ["Strasse.txt", "Straße.txt", "Οδός", "ΟΔΌΣ 2"] {
             put(&mut v, &format!("/{name}"), name.as_bytes()).unwrap_or_else(|e| panic!("{format:?} {name}: {e:?}"));

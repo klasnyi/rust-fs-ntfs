@@ -436,6 +436,18 @@ impl<R: Raw> Gather<R> {
         Some(b)
     }
 
+    /// A part of the table of FAT where the clusters that are taken into use are linked, and nothing leads to them yet.
+    fn linked(&self, at: u64, old: &[u8], new: &[u8]) -> Option<Vec<u8>> {
+        let s = self.shape.as_ref().filter(|s| s.format != Format::ExFat)?;
+        let width = s.width() as usize;
+        let first = self.first_in(at)?;
+        let both = old.chunks_exact(width).zip(new.chunks_exact(width)).zip(first..);
+        let one = both.flat_map(|((a, b), n)| if self.is_used(n) { a } else { b });
+        let mut b: Vec<u8> = one.copied().collect();
+        self.stamp(at, &mut b, true);
+        Some(b)
+    }
+
     /// How many names more a part of a folder has than before.
     fn grows(&self, old: &[u8], new: &[u8]) -> i64 {
         let ex = self.shape.as_ref().is_some_and(|s| s.format == Format::ExFat);
@@ -516,13 +528,16 @@ impl<R: Raw> Gather<R> {
             self.barrier()?;
         }
         if !written {
-            let alone: Vec<_> = notes
-                .iter()
-                .filter_map(|n| Some((n.0, self.alone(n.0, &n.1, &n.3, false)?)))
-                .collect();
-            if !alone.is_empty() {
-                self.write_runs(alone.iter().map(|n| (n.0, &n.1[..])))?;
-                self.barrier()?;
+            let alone = |n: &(u64, Vec<u8>, Option<Vec<u8>>, Vec<u8>)| Some((n.0, self.alone(n.0, &n.1, &n.3, false)?));
+            let alone: Vec<_> = notes.iter().filter_map(alone).collect();
+            // Then the new ones are linked, and only after that something leads to them: the root may grow for our very name.
+            let linked = |n: &(u64, Vec<u8>, Option<Vec<u8>>, Vec<u8>)| Some((n.0, self.linked(n.0, &n.1, &n.3)?));
+            let linked: Vec<_> = notes.iter().filter_map(linked).collect();
+            for some in [alone, linked] {
+                if !some.is_empty() {
+                    self.write_runs(some.iter().map(|n| (n.0, &n.1[..])))?;
+                    self.barrier()?;
+                }
             }
         }
         let table = notes.iter().filter_map(|n| Some((n.0, n.2.as_deref()?)));
@@ -552,10 +567,6 @@ impl<R: Raw> Gather<R> {
                     self.barrier()?;
                 }
                 part.push((*at, &new[..]));
-                if apart && comes && is_half(new) {
-                    self.write_runs(part.drain(..))?;
-                    self.barrier()?;
-                }
             }
             if !part.is_empty() {
                 self.write_runs(part.into_iter())?;
