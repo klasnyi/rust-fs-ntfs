@@ -426,27 +426,36 @@ fn work(v: &mut Plain<Ram>, each: bool) -> Result<(), Error> {
     v.close()
 }
 
+/// The names `work` gives to a file, one after another.
+fn places(k: &str) -> [String; 3] {
+    let one = "/Фото и й/снимок 4.jpg";
+    let to = "Внутри/переехал и получил совсем другое длинное имя.jpg";
+    [
+        k.into(),
+        k.replace("/Фото и й/Внутри/", "/Новая папка/Внутри/")
+            .replace(one, &format!("/Новая папка/{to}")),
+        k.replace(one, &format!("/Фото и й/{to}")),
+    ]
+}
+/// What `work` deletes.
+const MAY_GO: [&str; 2] = ["/фильм.mov", "/Фото и й/снимок 2.jpg"];
+
+/// For Windows to compare: may it be gone, where a file may be, what may be in it.
+fn for_others(to: &std::path::Path, old: &Files, new: &Files) {
+    let hex = |f: &(u64, [u8; 32])| f.1.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let line = |(k, is): (&String, &_)| {
+        let hashes: Vec<_> = [Some(is), new.get(k)].into_iter().flatten().map(hex).collect();
+        let gone = MAY_GO.contains(&k.as_str());
+        format!("{gone}\t{}\t{}\n", places(k).join("|"), hashes.join("|"))
+    };
+    std::fs::write(to, old.iter().map(line).collect::<String>()).unwrap();
+}
+
 /// What files may be found as: as they were, or as they have become.
 fn judge(now: &Files, old: &Files, new: &Files, what: &str) {
-    let moved = |k: &str| {
-        k.replace("/Фото и й/Внутри/", "/Новая папка/Внутри/").replace(
-            "/Фото и й/снимок 4.jpg",
-            "/Новая папка/Внутри/переехал и получил совсем другое длинное имя.jpg",
-        )
-    };
-    let between = |k: &str| {
-        k.replace(
-            "/Фото и й/снимок 4.jpg",
-            "/Фото и й/Внутри/переехал и получил совсем другое длинное имя.jpg",
-        )
-    };
-    let may_go = ["/фильм.mov", "/Фото и й/снимок 2.jpg"];
     for (k, is) in old {
-        let found: Vec<_> = [k.clone(), moved(k), between(k)]
-            .into_iter()
-            .filter_map(|k| now.get(&k))
-            .collect();
-        assert!(!found.is_empty() || may_go.contains(&k.as_str()), "{what}: {k} is lost");
+        let found: Vec<_> = places(k).iter().filter_map(|k| now.get(k)).collect();
+        assert!(!found.is_empty() || MAY_GO.contains(&k.as_str()), "{what}: {k} is lost");
         for f in found {
             assert!(*f == *is || new.get(k) == Some(f), "{what}: {k} is not what it was");
         }
@@ -454,9 +463,7 @@ fn judge(now: &Files, old: &Files, new: &Files, what: &str) {
     for (k, is) in now.iter().filter(|(k, _)| !k.starts_with("/.silidisk")) {
         let known = new.get(k) == Some(is)
             || old.get(k) == Some(is)
-            || old
-                .iter()
-                .any(|(o, was)| (moved(o) == *k || between(o) == *k) && was == is);
+            || old.iter().any(|(o, was)| places(o).contains(k) && was == is);
         assert!(known, "{what}: {k} came from nowhere");
     }
 }
@@ -549,14 +556,14 @@ fn cuts_in(format: Format, each: bool, more: usize) {
             Ok((mut v, None)) => {
                 healed += 1;
                 judge(&files(&mut v).unwrap(), &old, &new, &what);
-                // For macOS to look at: `DUMP` is a folder.
+                // For macOS and Windows to look at: `DUMP` is a folder. As the disk was left, and as we have put it in order.
                 if let Some(to) = std::env::var_os("DUMP").filter(|_| n % 5 == 0) {
                     v.close().unwrap();
-                    let name = format!(
-                        "{}-{each}-{more}-{count}.img",
-                        format!("{format:?}").replace(['(', ')'], "")
-                    );
-                    std::fs::write(std::path::Path::new(&to).join(name), ram.data()).unwrap();
+                    let kind = format!("{format:?}-{each}-{more}").replace(['(', ')'], "");
+                    let to = std::path::Path::new(&to);
+                    std::fs::write(to.join(format!("{kind}-{count}.img")), ram.data()).unwrap();
+                    std::fs::write(to.join(format!("{kind}-{count}-raw.img")), &d).unwrap();
+                    for_others(&to.join(format!("{kind}.txt")), &old, &new);
                 }
                 if n % 7 == 0 || more > 0 {
                     put(&mut v, "/после", &bytes(9, 50_000)).unwrap_or_else(|e| panic!("{what}: {e:?}"));
