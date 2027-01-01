@@ -79,6 +79,9 @@ impl Raw for Again<'_> {
             None => self.0.send(offset, buf),
         }
     }
+    fn own(&self) -> &[(u64, u64)] {
+        self.0.lock.map_or(&[], |l| &l.own)
+    }
     fn barrier(&mut self) -> Res<()> {
         Ok(())
     }

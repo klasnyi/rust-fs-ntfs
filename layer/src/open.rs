@@ -68,6 +68,8 @@ fn own_is_in_use<R: Raw>(disk: &mut Disk<R>) -> Result<()> {
     let map = bitmap::locate_bitmap_io(disk)?;
     let mut own = map.other_protected.clone();
     own.push((map.params.mft_lcn, map.params.mft_lcn + map.mft_clusters));
+    let cluster = map.params.cluster_size;
+    own.extend(disk.raw.own().iter().map(|(a, b)| (a / cluster, b.div_ceil(cluster))));
     for (from, to) in own.into_iter().filter(|(from, to)| from < to) {
         let used = bitmap::read_range_io(disk, &map, from, to - from)?;
         // The bytes begin with the one that has the bit of `from` in it.

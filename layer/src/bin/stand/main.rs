@@ -179,6 +179,9 @@ impl Raw for Image {
             None => self.send(offset, buf),
         }
     }
+    fn own(&self) -> &[(u64, u64)] {
+        self.lock.map_or(&[], |l| &l.own)
+    }
     fn barrier(&mut self) -> Res<()> {
         self.note(b'|', 0, &[])?;
         self.barriers += 1;

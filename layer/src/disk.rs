@@ -33,6 +33,10 @@ pub trait Raw: Send {
     fn write(&mut self, offset: u64, buf: &[u8]) -> Result<(), String>;
     /// Everything written before this call reaches the disk before anything written after it.
     fn barrier(&mut self) -> Result<(), String>;
+    /// What is never written there, from and to; the volume has to keep it in use.
+    fn own(&self) -> &[(u64, u64)] {
+        &[]
+    }
 }
 
 /// Changes go to the disk when this much of them waits.

@@ -43,7 +43,7 @@ def attach(access):
 
 def power(what):
     os.environ['PASSWORD'] = PASSWORD
-    return run('powershell', '-NoProfile', '-Command', "$ErrorActionPreference = 'Stop'; $p = ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force; " + what)
+    return run('pwsh', '-NoProfile', '-Command', "$ErrorActionPreference = 'Stop'; $p = ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force; " + what)
 
 
 def lock():
